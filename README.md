@@ -34,6 +34,7 @@ repository states no licence. The conversion steps are not included either.
    Tick several groups or people (the circle, or arrow keys and Space) to Ignore or Delete them at once.
    Resting the pointer on a face shows the whole photo; the Hover switch at the bottom of the sidebar turns that off.
    Double-click a face to see its photo filling the window and go on naming there. Pinch to zoom.
+   The Size slider at the bottom of the sidebar makes the thumbnails larger or smaller.
 3. Removing a name, renaming, Delete Name, and a folder's Remove All Tags take names out of the .xmp files at the next write.
 4. Review XMPs: see what will change in each file, edit faces there if needed, then write. Undo on a file, or Undo All, forgets what was
    going to be written. **A write itself cannot be undone.**

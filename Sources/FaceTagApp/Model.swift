@@ -263,7 +263,7 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
     /// A small picture for the Photos page. A few at a time; ones scrolled past before their turn are not read.
     func tile(_ path: String) async -> CGImage? {
         let q = tileQueue, c = copies, op = BlockOperation(), out = Tile()
-        op.addExecutionBlock { [weak op] in if op?.isCancelled == false { autoreleasepool { out.img = try? Detector.preview(URL(fileURLWithPath: path), maxPixel: 320, cache: c) } } }
+        op.addExecutionBlock { [weak op] in if op?.isCancelled == false { autoreleasepool { out.img = try? Detector.preview(URL(fileURLWithPath: path), maxPixel: 480, cache: c) } } }
         await withTaskCancellationHandler { await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in op.completionBlock = { c.resume() }; q.addOperation(op) } } onCancel: { op.cancel() }
         if let i = out.img { tiles.setObject(i, forKey: path as NSString, cost: i.bytesPerRow * i.height) }; return out.img
     }

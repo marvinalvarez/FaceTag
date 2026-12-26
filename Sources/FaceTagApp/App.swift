@@ -22,6 +22,7 @@ struct ContentView: View {
     @Environment(Model.self) private var m
     @State private var side: CGFloat = 220        // right edge of the sidebar
     @AppStorage("hover") private var hover = true
+    @AppStorage("thumbs") private var thumbs = 1.0          // the Size slider
     var body: some View {
         @Bindable var m = m
         NavigationSplitView {
@@ -50,6 +51,7 @@ struct ContentView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) { VStack(alignment: .leading, spacing: 0) {
                 if m.writing != nil { WriteJobView().padding(10) }
                 if m.busy != nil { JobView().padding(10).contentShape(Rectangle()).onHover { m.hover = $0 } }
+                HStack(spacing: 8) { Text("Size"); Slider(value: $thumbs, in: 0.8...2).accessibilityLabel("Thumbnail size") }.controlSize(.small).padding(.horizontal, 14).padding(.top, 8).help("How large the thumbnails are")
                 Toggle("Hover", isOn: $hover).toggleStyle(.switch).controlSize(.small).padding(.horizontal, 14).padding(.top, 8)
                     .help("Off: resting the pointer on a face or photo does nothing. Click instead.")
                     .onChange(of: hover) { if !hover { m.closePeek() } }

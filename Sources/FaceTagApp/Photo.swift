@@ -12,7 +12,9 @@ struct PhotosView: View {
     @State private var people: [(name: String, photos: Int)] = []
     @State private var picked = Set<Int64>()
     @State private var at: Int64?            // the photo shown large
-    @State private var across = 3
+    @AppStorage("thumbs") private var thumbs = 1.0          // the Size slider
+    @State private var width: CGFloat = 360
+    private var across: Int { max(1, Int((width - 20 + 8) / (112 * thumbs + 8))) }
     @State private var me = UUID()
     @FocusState private var keys: Bool
     var body: some View {
@@ -55,9 +57,9 @@ struct PhotosView: View {
     var grid: some View {
         ScrollViewReader { to in
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 8, alignment: .top)], spacing: 10) { ForEach(rows) { p in PhotoTile(photo: p, on: picked.contains(p.id)).id(p.id).onTapGesture { click(p.id) } } }.padding(10)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 112 * thumbs), spacing: 8, alignment: .top)], spacing: 10) { ForEach(rows) { p in PhotoTile(photo: p, on: picked.contains(p.id)).id(p.id).onTapGesture { click(p.id) } } }.padding(10)
             }
-            .onGeometryChange(for: Int.self) { max(1, Int(($0.size.width - 20 + 8) / 120)) } action: { across = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             .focusable().focusEffectDisabled().focused($keys)
             .onMoveCommand { move([.left: -1, .right: 1, .up: -across, .down: across][$0] ?? 0) }
             .onChange(of: at) { if let at { to.scrollTo(at) } }

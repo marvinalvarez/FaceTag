@@ -15,12 +15,14 @@ struct PeopleView: View {
     @State private var left: [PhotoRow] = []       // photos without a face or a name
     @State private var renaming: PersonRow?
     @State private var deleting: PersonRow?
-    @State private var across = 5
+    @AppStorage("thumbs") private var thumbs = 1.0          // the Size slider
+    @State private var width: CGFloat = 800
+    private var across: Int { max(1, Int((width - 40 + 14) / (132 * thumbs + 14))) }          // cards in a row, for the arrow keys
     @State private var cursor: Stop?         // where the arrow keys are
     @State private var me = UUID()
     /// Something the arrow keys stop at: a group or a person with a preview, or a photo without anyone.
     struct Stop: Equatable { let key: String; var card: Card?, photo: Int64? }
-    let grid = [GridItem(.adaptive(minimum: 132), spacing: 14, alignment: .top)]
+    private var grid: [GridItem] { [GridItem(.adaptive(minimum: 132 * thumbs), spacing: 14, alignment: .top)] }
     var body: some View {
         let q = search.trimmingCharacters(in: .whitespaces)
         let named = m.people.filter { $0.photos > 0 && (q.isEmpty || $0.name.localizedStandardContains(q)) }.sorted { bySize ? $0.photos > $1.photos : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -36,7 +38,7 @@ struct PeopleView: View {
                 if !rest.isEmpty { Section { if nobody { ForEach(rest, id: \.key) { p in Button { m.closePeek(); m.photo = p } label: { PhotoTile(photo: p, on: cursor?.photo == p.id, hint: "Click to open it, then drag a box around a face or add who is there") }.buttonStyle(.plain).onHover { if $0 { m.pointed = p.id; cursor = Stop(key: p.key, photo: p.id) } else if m.pointed == p.id { m.pointed = nil } } } } } header: { HStack { header("Photos without anyone", "\(rest.count) \(rest.count == 1 ? "photo" : "photos") with no face and no name\(m.scanning != nil ? " so far" : ""). Click one to add who is there."); Button(nobody ? "Hide" : "Show") { nobody.toggle() }.help(nobody ? "Hide the photos without anyone" : "Show the photos without a face or a name") } } }
             }.padding(20)
         }.onChange(of: m.follow) { if let g = m.follow?.group { to.scrollTo("group \(g)") } }.onChange(of: cursor) { if let cursor { to.scrollTo(cursor.key) } }
-            .onGeometryChange(for: Int.self) { max(1, Int(($0.size.width - 40 + 14) / 146)) } action: { across = $0 } }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 } }
         .onChange(of: stops, initial: true) { m.walk(.people, me) { go(stops, $0, $1) } }.onDisappear { m.walk(.people, me, nil) }
         .onChange(of: cards, initial: true) { if m.path.isEmpty { m.cards = cards } }.onChange(of: m.path) { if m.path.isEmpty { m.cards = cards } }
         .navigationTitle("People").searchable(text: $search, prompt: "Name")
@@ -94,7 +96,7 @@ struct PeopleView: View {
     func card(_ p: PersonRow, _ note: String) -> some View {
         let hint = "\(p.name), \(note)\nClick to see all faces. Double-click to see the photo large. Right-click to rename."
         return VStack(spacing: 4) {
-            Thumb(face: p.cover, size: 120).hint(hint)
+            Thumb(face: p.cover, size: 120 * thumbs).hint(hint)
                 .contentShape(Rectangle()).onTapGesture(count: 2) { if let c = p.cover, m.show(Card(face: c, group: nil)) { m.big = true } }.onTapGesture { m.path.append(.person(p.id)) }
                 .accessibilityLabel(p.name).accessibilityAddTraits(.isButton)
                 .overlay(mark(p.key, p.cover, nil))
@@ -108,7 +110,7 @@ struct PeopleView: View {
     func card(_ g: GroupRow) -> some View {
         let who = "\(g.suggestedName.map { "Maybe \($0)" } ?? "Unnamed"), \(g.faces == 1 ? "1 face" : "\(g.faces) faces")"
         return VStack(spacing: 4) {
-            Thumb(face: g.cover, size: 120).hint("\(who)\nClick to check the faces and name them. Double-click to see the photo large.")
+            Thumb(face: g.cover, size: 120 * thumbs).hint("\(who)\nClick to check the faces and name them. Double-click to see the photo large.")
                 .contentShape(Rectangle()).onTapGesture(count: 2) { if m.show(Card(face: g.cover, group: g.id)) { m.big = true } }.onTapGesture { m.path.append(.group(g.id)) }
                 .accessibilityLabel(who).accessibilityAddTraits(.isButton)
                 .overlay(mark(g.key, g.cover, g.id))
@@ -181,13 +183,15 @@ struct FacesView: View {
 struct FaceGrid: View {
     @Environment(Model.self) private var m
     let faces: [FaceRow]; @Binding var picked: Selection; var flag = false, score = false
-    @State private var across = 6
+    @AppStorage("thumbs") private var thumbs = 1.0          // the Size slider
+    @State private var width: CGFloat = 700
+    private var across: Int { max(1, Int((width - 32 + 10) / (104 * thumbs + 10))) }
     @State private var last: Int64?          // where the arrow keys are
     @State private var me = UUID()
     @State private var before = Selection()         // what was selected before the first click of a double click
     var body: some View {
         let twice = Set(Dictionary(grouping: faces, by: \.photo).values.filter { g in g.count > (Set(g.map(\.person)).count == 1 && g[0].confirmed ? Library.limit(g[0].name ?? "") : 1) }.flatMap { $0.map(\.id) })
-        ScrollViewReader { to in ScrollView { LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 10)], spacing: 10) { ForEach(faces) { f in cell(f, twice.contains(f.id)) } }.padding(16) }.onChange(of: m.follow) { if let c = m.follow, c.group == nil { to.scrollTo(c.face) } }.onGeometryChange(for: Int.self) { max(1, Int(($0.size.width - 32 + 10) / 114)) } action: { across = $0 } }
+        ScrollViewReader { to in ScrollView { LazyVGrid(columns: [GridItem(.adaptive(minimum: 104 * thumbs), spacing: 10)], spacing: 10) { ForEach(faces) { f in cell(f, twice.contains(f.id)) } }.padding(16) }.onChange(of: m.follow) { if let c = m.follow, c.group == nil { to.scrollTo(c.face) } }.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 } }
             .onChange(of: faces.map(\.id), initial: true) { _, ids in m.walk(.faces, me) { go(ids, $0, $1) } }.onDisappear { m.walk(.faces, me, nil) }
     }
     func go(_ ids: [Int64], _ x: Int, _ y: Int) {
@@ -206,7 +210,7 @@ struct FaceGrid: View {
                 picked.click(f.id, shift: NSEvent.modifierFlags.contains(.shift), order: faces.map(\.id))
             }
         } label: {
-            Thumb(face: f.id, size: 100).opacity(on ? 1 : 0.45)
+            Thumb(face: f.id, size: 100 * thumbs).opacity(on ? 1 : 0.45)
                 .overlay { RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(on ? Theme.orange : .clear, lineWidth: 3) }
                 .overlay(alignment: .bottomLeading) { if !note.isEmpty { Text(note).font(.caption2).padding(.horizontal, 5).padding(.vertical, 2).background(score ? Theme.panel.opacity(0.85) : Theme.warn, in: RoundedRectangle(cornerRadius: Theme.radius)).foregroundStyle(score ? Theme.text : .black).padding(5) } }
         }

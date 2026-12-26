@@ -1,4 +1,6 @@
 # Changelog
+## 0.26.0 - 26 Dec 2026
+- A Size slider at the bottom of the sidebar makes the face and photo thumbnails larger or smaller, on every page.
 ## 0.25.0 - 26 Dec 2026
 - Double-click a face in People, or in an opened group or person, to see its photo filling the window. Naming, Ignore, Delete Tag, drawing a box
   and the arrow keys work there as in the preview. A single click works as before (in People it now waits for a possible second one).
