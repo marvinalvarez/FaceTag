@@ -117,7 +117,7 @@ struct PhotoTile: View {
                 .clipShape(RoundedRectangle(cornerRadius: Theme.radius)).overlay(RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(on ? Theme.orange : .clear, lineWidth: 3))
             Text(photo.names.isEmpty ? (photo.file as NSString).lastPathComponent : photo.names.joined(separator: ", ")).font(.caption).foregroundStyle(photo.names.isEmpty ? Theme.dim : Theme.text).lineLimit(1).truncationMode(photo.names.isEmpty ? .middle : .tail)
         }
-        .contentShape(Rectangle()).accessibilityElement(children: .ignore).accessibilityLabel("\(photo.file), \(photo.names.joined(separator: ", "))").accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton).help(tip)       // last, or the pointer gets nothing
+        .contentShape(Rectangle()).accessibilityElement(children: .ignore).accessibilityLabel("\(photo.file), \(photo.names.joined(separator: ", "))").accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton).hint(tip)       // last, or the pointer gets nothing
         .task { if let i = m.small(photo.path) { img = i; return }; try? await Task.sleep(for: .milliseconds(60)); if Task.isCancelled { return }; img = await m.tile(photo.path); gone = img == nil }
         .task(id: m.changes) { try? await Task.sleep(for: .milliseconds(90)); if Task.isCancelled { return }; let i = await m.info(photo.path, photo.id); if !Task.isCancelled { info = i.lines; stars = i.stars } }
     }
@@ -218,7 +218,7 @@ struct PhotoView: View {
             return ZStack(alignment: .topLeading) {
                 Image(img, scale: 1, label: Text(photo.file)).resizable().frame(width: s.width, height: s.height)
                     .gesture(DragGesture(minimumDistance: 6).onChanged { drag = norm(rect($0.startLocation, $0.location)) }.onEnded { v in drag = nil; let b = norm(rect(v.startLocation, v.location)); if b.width > 0.005, b.height > 0.005 { at = nil; draft = b } })
-                    .onTapGesture { at = nil; draft = nil }.help(([photo.file] + info + ["Drag a box around a face that was missed", "Press 1 to 5 for stars, 0 to clear."]).joined(separator: "\n"))
+                    .onTapGesture { at = nil; draft = nil }.hint(([photo.file] + info + ["Drag a box around a face that was missed", "Press 1 to 5 for stars, 0 to clear."]).joined(separator: "\n"))
                 if let c, draft == nil, drag == nil, let f = faces.first(where: { $0.id == at }) { CloseUp(img: img, face: f.box, shown: c, keep: others + [c] + buttons, all: s) }
                 ForEach(faces) { f in
                     let r = view(f.box), on = f.id == at
@@ -283,6 +283,7 @@ struct KeywordRow: View {
 /// reach somebody who was not pointed at.
 struct Pointing: ViewModifier {
     let under: (CGPoint, Int64?) -> Int64?, ready: () -> Bool, choose: (Int64) -> Void
+    @AppStorage("hover") private var hover = true
     @State private var start: CGPoint?
     @State private var moved = false
     @State private var over: Int64?          // chosen once on arrival, so a face chosen in another way stays chosen
@@ -291,7 +292,7 @@ struct Pointing: ViewModifier {
             guard case .active(let p) = h else { over = nil; return }
             let s = start ?? p; start = s
             if !moved { moved = hypot(p.x - s.x, p.y - s.y) > 3 }
-            guard moved else { return }
+            guard moved, hover else { return }
             let f = under(p, over); if f == nil { over = nil }
             guard let f, f != over else { return }
             if ready() { over = f; choose(f) }

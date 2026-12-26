@@ -22,8 +22,8 @@ Put `FaceEmbedding.mlpackage` in `~/Library/Application Support/FaceTag/`. It is
 ## Cat model (optional)
 Without it, cats are still found and get boxes, but are not recognised: you name each one by hand. To have them recognised, add a
 `CatEmbedding.mlpackage` to the same folder before building: a Core ML model that takes a 224 by 224 picture of a cat's face and gives
-128 numbers. FaceTag was made with one converted from [NekoNet](https://github.com/tokudayo/NekoNet). It is not included, and neither
-are the conversion steps, because that repository states no licence.
+128 numbers. FaceTag was made with one converted from [NekoNet](https://github.com/tokudayo/NekoNet). The model is not included, because that
+repository states no licence. The conversion steps are not included either.
 
 ## Use
 1. Scan Folder. Scanning only reads the folder.
@@ -31,6 +31,9 @@ are the conversion steps, because that repository states no licence.
    Photos, Suggestions: click the faces that are right. Photos, Replaced: photos whose file was replaced since you named them.
    The menu beside the search box in Photos shows only the photos of one person.
    A photo's view also has a Keywords row: every other keyword in its .xmp file, to change, remove or add.
+   Tick several groups or people (the circle, or arrow keys and Space) to Ignore or Delete them at once.
+   Resting the pointer on a face shows the whole photo; the Hover switch at the bottom of the sidebar turns that off.
+   Double-click a face to see its photo filling the window and go on naming there. Pinch to zoom.
 3. Removing a name, renaming, Delete Name, and a folder's Remove All Tags take names out of the .xmp files at the next write.
 4. Review XMPs: see what will change in each file, edit faces there if needed, then write. Undo on a file, or Undo All, forgets what was
    going to be written. **A write itself cannot be undone.**

@@ -268,7 +268,17 @@ public final class Library {
             try after()
         }
     }
-    func push(_ t: String, _ f: @escaping () throws -> Void) { undoStack.append((t, f)); if undoStack.count > 50 { undoStack.removeFirst() } }
+    func push(_ t: String, _ f: @escaping () throws -> Void) { undoStack.append((t, f)); if undoStack.count > 50, !gathering { undoStack.removeFirst() } }
+    private var gathering = false
+    /// Several steps that are undone as one, also the ones done before a later one failed.
+    private func together(_ title: String, _ body: () throws -> Void) throws {
+        let was = undoStack; undoStack = []; gathering = true
+        defer {
+            let steps = undoStack; undoStack = was; gathering = false
+            if !steps.isEmpty { push(title) { for s in steps.reversed() { try s.1() } } }
+        }
+        try body()
+    }
     private func freshGroup() throws -> Int64 { try db.int("SELECT coalesce(max(cluster_id),0)+1 FROM face") }
 
     /// The main action: one name for any number of faces.
@@ -485,6 +495,27 @@ public final class Library {
             for f in faces { try db.run("UPDATE face SET person_id=?,confirmed=?,cluster_id=? WHERE id=?", f) }
             for t in tags { try db.run("INSERT OR IGNORE INTO photo_person VALUES(?,?)", t) }
             for r in no { try db.run("INSERT OR IGNORE INTO face_rejection SELECT id,? FROM face WHERE id=?", [r[1], r[0]]) }
+        }
+    }
+
+    /// Several names and unnamed groups at once. The names go as with Delete Name, their faces stay; the faces of the groups are deleted.
+    public func delete(people: [Int64], groups: [Int64]) throws {
+        let ids = try groups.flatMap { try faces(group: $0).map(\.id) }          // before the names go: their faces may join these groups
+        try together("Delete \(people.count + groups.count) Selected") {
+            for p in people { try deleteName(person: p) }
+            if !ids.isEmpty { try delete(ids) }
+        }
+    }
+
+    /// Several names and unnamed groups at once: the names go, and all these faces are ignored.
+    public func ignore(people: [Int64], groups: [Int64]) throws {
+        var ids = try groups.flatMap { try faces(group: $0).map(\.id) }
+        try together("Ignore \(people.count + groups.count) Selected") {
+            for p in people {
+                ids += try db.run("SELECT id FROM face WHERE person_id=? AND confirmed=1", [.int(p)]).map { $0[0].i }
+                try deleteName(person: p)
+            }
+            if !ids.isEmpty { try ignore(ids) }
         }
     }
 

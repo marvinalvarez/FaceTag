@@ -1,4 +1,16 @@
 # Changelog
+## 0.25.0 - 26 Dec 2026
+- Double-click a face in People, or in an opened group or person, to see its photo filling the window. Naming, Ignore, Delete Tag, drawing a box
+  and the arrow keys work there as in the preview. A single click works as before (in People it now waits for a possible second one).
+- The preview has a button to fill the window and back, and a double-click on the photo does the same. Pinch to zoom, two fingers to move; Esc closes.
+## 0.24.0 - 26 Dec 2026
+- People: the arrow keys show where they are with an orange frame, and Space selects or deselects that group or person.
+  With Hover off, the arrow keys move the frame without opening the large preview.
+## 0.23.0 - 26 Dec 2026
+- A Hover switch at the bottom of the sidebar. Off: resting the pointer on a face or photo shows no large preview or tooltip and chooses no face.
+## 0.22.0 - 26 Dec 2026
+- People: named people have a selection circle too. The bar at the bottom has Ignore and Delete for everything selected.
+  Delete takes names away (their faces become unnamed) and deletes the faces of selected groups. Ignore hides all the faces. Command-Z undoes it in one step.
 ## 0.21.0 - 26 Dec 2026
 - Review XMPs has the same photo editor as the Photos page. Click a row to edit it.
 - Undo on a file, and Undo All, forget what was going to be written: names, keywords and stars go back to what the file says. Command-Z reverses it.

@@ -21,6 +21,7 @@ import SwiftUI
 struct ContentView: View {
     @Environment(Model.self) private var m
     @State private var side: CGFloat = 220        // right edge of the sidebar
+    @AppStorage("hover") private var hover = true
     var body: some View {
         @Bindable var m = m
         NavigationSplitView {
@@ -49,6 +50,9 @@ struct ContentView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) { VStack(alignment: .leading, spacing: 0) {
                 if m.writing != nil { WriteJobView().padding(10) }
                 if m.busy != nil { JobView().padding(10).contentShape(Rectangle()).onHover { m.hover = $0 } }
+                Toggle("Hover", isOn: $hover).toggleStyle(.switch).controlSize(.small).padding(.horizontal, 14).padding(.top, 8)
+                    .help("Off: resting the pointer on a face or photo does nothing. Click instead.")
+                    .onChange(of: hover) { if !hover { m.closePeek() } }
                 Text("FaceTag \(Model.version)").font(.caption).foregroundStyle(Theme.dim).textSelection(.enabled).padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
                     .help("The version you are using (build \(Model.build))")
             }.background(Theme.back) }
@@ -79,6 +83,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in m.inBack(false); m.look() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in m.inBack(true) }
         .onChange(of: m.busy) { m.look() }
+        .onChange(of: m.page) { m.closePeek() }
         .sheet(item: $m.photo) { PhotoView(photo: $0) }
         .sheet(item: $m.shown) { s in ReportSheet(saved: s) }
         .alert("FaceTag", isPresented: Binding(get: { m.error != nil }, set: { if !$0 { m.error = nil } })) { Button("OK") {} } message: { Text(m.error ?? "") }
@@ -151,7 +156,14 @@ private struct Peeks: ViewModifier {
             .onDisappear { if let face { m.unhover(face); m.placed(face, nil) } }
     }
 }
+/// A tooltip on a face or photo, which the Hover switch turns off with the previews.
+private struct Hint: ViewModifier {
+    @AppStorage("hover") private var hover = true
+    let text: String
+    func body(content: Content) -> some View { content.help(hover ? text : "") }
+}
 extension View {
+    func hint(_ text: String) -> some View { modifier(Hint(text: text)) }
     /// Shows the whole photo, large, while the pointer rests on this face. People can be named there.
     func peeks(_ face: Int64?, group: Int64? = nil, _ m: Model) -> some View { modifier(Peeks(face: face, group: group, m: m)) }
 }
@@ -173,41 +185,71 @@ struct PeekView: View {
     @State private var info: PhotoInfo?
     @State private var change: Renaming?     // waiting for: this face, or all of that person
     @State private var group: [Int64] = []       // faces of the group when the preview was opened: a scan may add more, which a name must not reach unseen
+    @State private var sharp: CGImage?       // the sharper picture while maximized
+    @State private var zoom: CGFloat = 1
+    @State private var pan = CGSize.zero
+    @State private var pinch: (z: CGFloat, o: CGSize)?
+    @State private var area = CGSize.zero      // room for the zoomed photo
+    @State private var fit = CGSize.zero       // and its size at 1x
+    @State private var scroll: Any?
     init(peek: Peek) { self.peek = peek; _at = State(initialValue: peek.face.id) }
     var now: FaceRow? { faces.first { $0.id == at } }
     var open: Bool { now.map { !$0.confirmed && !$0.ignored } == true }
     var body: some View {
         GeometryReader { g in
-            let a = peek.anchor.offsetBy(dx: -g.frame(in: .global).minX, dy: -g.frame(in: .global).minY), right = g.size.width - a.maxX, left = a.minX
-            let room = CGSize(width: max(200, min(640, max(right, left) - 34)), height: max(160, min(560, g.size.height - 172)))
-            let full = peek.img.map { CGSize(width: $0.width, height: $0.height) } ?? CGSize(width: 1, height: 1), k = min(room.width / full.width, room.height / full.height, peek.img == nil ? 260 : 9)
-            let s = CGSize(width: full.width * k, height: full.height * k), w = max(s.width, min(540, g.size.width - 40)), box = CGSize(width: w + 20, height: s.height + 130)
-            VStack(alignment: .leading, spacing: 8) {
-                Group { if let i = peek.img { picture(i, s) } else { Thumb(face: at, size: s.width) } }.frame(width: w)
-                naming
-                // Always there, so nothing moves when it has been read.
-                HStack(spacing: 8) { StarsText(n: info?.stars ?? 0); Text(info.map { $0.short.isEmpty ? "No camera details in this photo" : $0.short } ?? " ").font(.caption).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.tail).help(info?.lines.joined(separator: "\n") ?? "") }.font(.caption)
-                HStack {
-                    Text(peek.img == nil ? "Photo not available. Is the drive connected?" : (peek.face.file as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    if peek.img != nil {
-                        Text(found.isEmpty ? "Face missed? Drag a box around it." : found).lineLimit(1)
-                        Button(working && draft == nil ? "Looking…" : "Rescan for Faces") { rescan() }.buttonStyle(.link).disabled(m.busy != nil || working).help("Look again, more thoroughly, for faces in this photo. Names stay.")
-                    }
-                    Button("Open Photo") { let p = peek.face.photo; m.closePeek(); m.attempt { m.photo = try m.lib.photo(p) } }.buttonStyle(.link).help("Also lets you resize boxes and add people whose face is not visible")
-                }.font(.caption).foregroundStyle(Theme.dim)
+            if m.big {
+                let img = sharp ?? peek.img, full = img.map { CGSize(width: $0.width, height: $0.height) } ?? CGSize(width: 1, height: 1)
+                let room = CGSize(width: max(200, g.size.width - 32), height: max(160, g.size.height - 140))
+                let k = img == nil ? 260 : min(room.width / full.width, room.height / full.height), s = CGSize(width: full.width * k, height: full.height * k)
+                VStack(spacing: 8) {
+                    Group { if let i = img { zoomed(i, s, room) } else { Thumb(face: at, size: min(s.width, 260)) } }.frame(width: room.width, height: room.height)
+                    VStack(spacing: 8) { naming; infoRow; fileRow }.background(Theme.back).zIndex(1)          // over the zoomed photo, also for clicks
+                }.padding(16).frame(width: g.size.width, height: g.size.height).background(Theme.back.ignoresSafeArea())
+                .contentShape(Rectangle()).onHover { m.inside($0) }.onExitCommand { m.closePeek() }
+            } else {
+                let a = peek.anchor.offsetBy(dx: -g.frame(in: .global).minX, dy: -g.frame(in: .global).minY), right = g.size.width - a.maxX, left = a.minX
+                let room = CGSize(width: max(200, min(640, max(right, left) - 34)), height: max(160, min(560, g.size.height - 172)))
+                let full = peek.img.map { CGSize(width: $0.width, height: $0.height) } ?? CGSize(width: 1, height: 1), k = min(room.width / full.width, room.height / full.height, peek.img == nil ? 260 : 9)
+                let s = CGSize(width: full.width * k, height: full.height * k), w = max(s.width, min(540, g.size.width - 40)), box = CGSize(width: w + 20, height: s.height + 130)
+                VStack(alignment: .leading, spacing: 8) {
+                    Group { if let i = peek.img { picture(i, s) } else { Thumb(face: at, size: s.width) } }.frame(width: w)
+                    naming
+                    infoRow
+                    fileRow
+                }
+                .frame(width: w).padding(10).background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius)).overlay(RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(Theme.raised)).shadow(radius: 12, y: 4)
+                .contentShape(Rectangle()).onHover { m.inside($0) }.onExitCommand { m.closePeek() }
+                .position(x: min(max(right >= left ? a.maxX + 4 + box.width / 2 : a.minX - 4 - box.width / 2, box.width / 2 + 4), max(box.width / 2 + 4, g.size.width - box.width / 2 - 4)), y: min(max(a.midY, box.height / 2 + 8), max(box.height / 2 + 8, g.size.height - box.height / 2 - 8)))
             }
-            .frame(width: w).padding(10).background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius)).overlay(RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(Theme.raised)).shadow(radius: 12, y: 4)
-            .contentShape(Rectangle()).onHover { m.inside($0) }.onExitCommand { m.closePeek() }
-            .position(x: min(max(right >= left ? a.maxX + 4 + box.width / 2 : a.minX - 4 - box.width / 2, box.width / 2 + 4), max(box.width / 2 + 4, g.size.width - box.width / 2 - 4)), y: min(max(a.midY, box.height / 2 + 8), max(box.height / 2 + 8, g.size.height - box.height / 2 - 8)))
         }
-        .onAppear { later = m.after(peek); m.ready(later); if let g = peek.group { group = ((try? m.lib.faces(group: g)) ?? []).map(\.id) }; load(); if now?.name == nil { focus = 1 } }
-        .onDisappear { m.peekText = ""; m.peekHold = false }
+        .onAppear { later = m.after(peek); m.ready(later); if let g = peek.group { group = ((try? m.lib.faces(group: g)) ?? []).map(\.id) }; load(); if now?.name == nil { focus = 1 }; startScroll() }
+        .onDisappear { m.peekText = ""; m.peekHold = false; if let s = scroll { NSEvent.removeMonitor(s); scroll = nil } }
         .task(id: m.changes) { if let p = (try? m.lib.photo(peek.face.photo))?.path { let i = await m.info(p, peek.face.photo); if !Task.isCancelled { info = i } } }
+        .task(id: "\(peek.face.photo) \(m.big)") {
+            guard m.big, let p = (try? m.lib.photo(peek.face.photo))?.path else { sharp = nil; return }
+            let i = await m.image(p, 6000)
+            if !Task.isCancelled { sharp = i }
+        }
         .onChange(of: draft != nil || drag != nil || working || change != nil || menu) { _, on in m.peekHold = on }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in menu = true }.onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in menu = false }
         .asks($change) { m.rest(); m.peekText = ""; load() }
-        .onChange(of: m.version) { load() }.onChange(of: at) { draft = nil; m.peekText = ""; load(); focus += 1 }
+        .onChange(of: m.version) { load() }.onChange(of: m.big) { _, on in if !on { zoom = 1; pan = .zero; pinch = nil } }
+        .onChange(of: at) { draft = nil; m.peekText = ""; load(); focus += 1; zoom = 1; pan = .zero; pinch = nil }
+    }
+    var infoRow: some View {
+        // Always there, so nothing moves when it has been read.
+        HStack(spacing: 8) { StarsText(n: info?.stars ?? 0); Text(info.map { $0.short.isEmpty ? "No camera details in this photo" : $0.short } ?? " ").font(.caption).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.tail).help(info?.lines.joined(separator: "\n") ?? "") }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+    }
+    var fileRow: some View {
+        HStack {
+            Text(peek.img == nil ? "Photo not available. Is the drive connected?" : (peek.face.file as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            if peek.img != nil {
+                Text(found.isEmpty ? "Face missed? Drag a box around it." : found).lineLimit(1)
+                Button(working && draft == nil ? "Looking…" : "Rescan for Faces") { rescan() }.buttonStyle(.link).disabled(m.busy != nil || working).help("Look again, more thoroughly, for faces in this photo. Names stay.")
+            }
+            Button("Open Photo") { let p = peek.face.photo; m.closePeek(); m.attempt { m.photo = try m.lib.photo(p) } }.buttonStyle(.link).help("Also lets you resize boxes and add people whose face is not visible")
+        }.font(.caption).foregroundStyle(Theme.dim)
     }
     var naming: some View {
         @Bindable var m = m
@@ -222,6 +264,7 @@ struct PeekView: View {
             if draft != nil { Button("Cancel") { draft = nil; m.peekText = "" }.controlSize(.small).disabled(working).help("Remove the new box") }
             else if let f = now, !f.confirmed { Button(f.ignored ? "Restore Face" : n > 1 ? "Ignore \(n) Faces" : "Ignore Face") { ignore(!f.ignored) }.controlSize(.small).fixedSize().help(f.ignored ? "Offer this face for naming again" : "Stop offering this face for naming. Find it again in Photos, Ignored.") }
             if draft == nil, now != nil { Button("Delete Tag") { delete(at) }.controlSize(.small).fixedSize().disabled(working).help(DeleteChip.help) }
+            Button { m.big.toggle() } label: { Image(systemName: m.big ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").foregroundStyle(Theme.dim) }.buttonStyle(.plain).accessibilityLabel(m.big ? "Minimize preview" : "Maximize preview").help(m.big ? "Back to the small preview (double-click the photo)" : "Fill the window with this photo (double-click the photo)")
             Button { m.closePeek() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.dim) }.buttonStyle(.plain).accessibilityLabel("Close preview").help("Close this preview (Esc)")
         }
     }
@@ -257,6 +300,35 @@ struct PeekView: View {
             hints = now?.confirmed == false ? try Clusterer().candidates(m.lib.db, face: at).filter { !here.contains($0.0) }.prefix(3).compactMap { c in m.people.first { $0.id == c.0 }?.name } : []
         }
     }
+    func clamp(_ p: CGSize, _ s: CGSize, _ room: CGSize, _ z: CGFloat) -> CGSize {
+        let mx = max(0, (s.width * z - room.width) / 2), my = max(0, (s.height * z - room.height) / 2)
+        return CGSize(width: min(max(p.width, -mx), mx), height: min(max(p.height, -my), my))
+    }
+    func zoomed(_ i: CGImage, _ s: CGSize, _ room: CGSize) -> some View {
+        let z = zoom, full = CGSize(width: s.width * z, height: s.height * z), off = clamp(pan, s, room, z)
+        return ZStack { picture(i, full).offset(x: off.width, y: off.height) }
+            .frame(width: room.width, height: room.height).clipped().contentShape(Rectangle())
+            .onChange(of: room, initial: true) { area = room }.onChange(of: s, initial: true) { fit = s }
+            .simultaneousGesture(MagnifyGesture()
+                .onChanged { v in
+                    let start = pinch ?? (z: zoom, o: pan)
+                    if pinch == nil { pinch = start }
+                    let nz = min(max(start.z * v.magnification, 1), 8), p = v.startLocation, c = CGPoint(x: room.width / 2, y: room.height / 2), r = nz / start.z
+                    zoom = nz
+                    pan = clamp(CGSize(width: r * start.o.width + (1 - r) * (p.x - c.x), height: r * start.o.height + (1 - r) * (p.y - c.y)), s, room, nz)
+                }
+                .onEnded { _ in pinch = nil })
+    }
+    func startScroll() {
+        scroll = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
+            nonisolated(unsafe) let e = e
+            return MainActor.assumeIsolated {
+                guard m.big, zoom > 1 else { return e }
+                pan = clamp(CGSize(width: pan.width + e.scrollingDeltaX, height: pan.height + e.scrollingDeltaY), fit, area, zoom)
+                return nil
+            }
+        }
+    }
     func picture(_ i: CGImage, _ s: CGSize) -> some View {
         func view(_ b: CGRect) -> CGRect { CGRect(x: b.minX * s.width, y: (1 - b.maxY) * s.height, width: b.width * s.width, height: b.height * s.height) }
         func norm(_ a: CGPoint, _ b: CGPoint) -> CGRect { CGRect(x: min(a.x, b.x) / s.width, y: 1 - max(a.y, b.y) / s.height, width: abs(a.x - b.x) / s.width, height: abs(a.y - b.y) / s.height).intersection(CGRect(x: 0, y: 0, width: 1, height: 1)) }
@@ -268,13 +340,14 @@ struct PeekView: View {
         let buttons = avoid + (now.map { !$0.confirmed && !$0.ignored } == true ? [IgnoreChip.place(whole.count, face: c, avoid: avoid, others: others, all: s)] : [])
         return ZStack(alignment: .topLeading) {
             Image(i, scale: 1, label: Text(peek.face.file)).resizable().interpolation(.high).frame(width: s.width, height: s.height)
-                .gesture(DragGesture(minimumDistance: 6).onChanged { if !working { drag = norm($0.startLocation, $0.location) } }.onEnded { v in drag = nil; let b = norm(v.startLocation, v.location); if !working, !b.isNull, b.width > 0.005, b.height > 0.005 { m.peekText = ""; found = ""; draft = b; focus += 1 } }).help(([peek.face.file] + (info?.lines ?? []) + ["Drag a box around a face that was missed", "Press 1 to 5 for stars, 0 to clear."]).joined(separator: "\n"))
+                .onTapGesture(count: 2) { m.big.toggle() }
+                .gesture(DragGesture(minimumDistance: 6).onChanged { if !working, !Model.doubled { drag = norm($0.startLocation, $0.location) } }.onEnded { v in drag = nil; let b = norm(v.startLocation, v.location); if !working, !Model.doubled, !b.isNull, b.width > 0.005, b.height > 0.005 { m.peekText = ""; found = ""; draft = b; focus += 1 } }).help(([peek.face.file] + (info?.lines ?? []) + ["Drag a box around a face that was missed", "Press 1 to 5 for stars, 0 to clear."]).joined(separator: "\n"))
             if draft == nil, drag == nil, let f = now { CloseUp(img: i, face: f.box, shown: c, keep: boxes + names, all: s) }
             ForEach(faces) { f in
                 let r = view(f.box), on = f.id == at && draft == nil
                 RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(on ? Theme.orange : f.confirmed ? Theme.good : f.ignored ? Theme.dim : Theme.text, lineWidth: on ? 3 : 1.5).contentShape(Rectangle())
                     .overlay(alignment: .bottom) { if let n = f.name ?? (f.ignored ? "Ignored" : on ? nil : m.guess(f, faces)) { Text(n).font(.caption2).padding(.horizontal, 4).background(.black.opacity(0.65)).foregroundStyle(f.confirmed || f.ignored ? .white : Theme.orange).fixedSize().offset(y: 15) } }
-                    .frame(width: r.width, height: r.height).offset(x: r.minX, y: r.minY).onTapGesture { draft = nil; at = f.id }.contextMenu { if !working { Button("Delete Tag", role: .destructive) { delete(f.id) }.help(DeleteChip.help) } }.accessibilityLabel(f.name ?? "Unnamed face").help(f.tip(m.guess(f, faces), on ? "" : "Point here to choose this face")).accessibilityAddTraits(.isButton)
+                    .frame(width: r.width, height: r.height).offset(x: r.minX, y: r.minY).onTapGesture { if !Model.doubled { draft = nil; at = f.id } }.contextMenu { if !working { Button("Delete Tag", role: .destructive) { delete(f.id) }.help(DeleteChip.help) } }.accessibilityLabel(f.name ?? "Unnamed face").help(f.tip(m.guess(f, faces), on ? "" : "Point here to choose this face")).accessibilityAddTraits(.isButton)
             }
             if let f = now, !f.confirmed, !f.ignored, m.peekText.isEmpty, draft == nil, drag == nil, !working {
                 IgnoreChip(count: whole.count, face: c, avoid: avoid, others: others, all: s) { ignore(true) }
@@ -286,7 +359,7 @@ struct PeekView: View {
             }
             if let b = drag ?? draft { let r = view(b); Rectangle().strokeBorder(Theme.orange, style: StrokeStyle(lineWidth: 2, dash: [5])).frame(width: r.width, height: r.height).offset(x: r.minX, y: r.minY).allowsHitTesting(false) }
         }.frame(width: s.width, height: s.height)
-        .modifier(Pointing(under: { Placing.face(under: $0, boxes: faces.map { ($0.id, view($0.box)) }, buttons: buttons, was: $1) }, ready: { draft == nil && drag == nil && !working && change == nil && !menu && m.peekText.isEmpty }) { at = $0 })
+        .modifier(Pointing(under: { Placing.face(under: $0, boxes: faces.map { ($0.id, view($0.box)) }, buttons: buttons, was: $1) }, ready: { draft == nil && drag == nil && !working && change == nil && !menu && m.peekText.isEmpty && !Model.doubled }) { at = $0 })
         .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
     }
 }

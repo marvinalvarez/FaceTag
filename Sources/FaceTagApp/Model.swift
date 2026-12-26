@@ -47,6 +47,7 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
     var peekText = ""        // name being typed in the preview
     private var peekInside = false
     var peekHold = false     // a new box is being drawn or named in the preview, or the photo is being read again
+    var big = false          // the preview fills the window
     var peek: Peek?          // large preview of the face under the pointer
     let lib: Library
     private let dbPath: String, model: URL
@@ -241,6 +242,11 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
                 // The arrow keys go through what the page shows wherever the cursor is, for example still in the sidebar, unless something is being typed.
                 if let self, let walk = self.walking, let d = [123: (-1, 0), 124: (1, 0), 125: (0, 1), 126: (0, -1)][e.keyCode],
                    e.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]), let w = e.window, NSApp.modalWindow == nil, w.attachedSheet == nil, !w.isSheet, NameBox.free(w, over: true) { walk(d.0, d.1); return nil }
+                // Space selects or deselects the group or person the arrow keys are on: no steps right or down.
+                if let self, e.keyCode == 49, self.page == .people, self.path.isEmpty, !self.big, let walk = self.walking,
+                   e.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]), let w = e.window, NSApp.modalWindow == nil, w.attachedSheet == nil, !w.isSheet, NameBox.free(w, over: true) { if !e.isARepeat { walk(0, 0) }; return nil }
+                // Escape closes the maximized preview, unless a name is being typed or a new box is open.
+                if let self, e.keyCode == 53, self.big, self.peekText.isEmpty, !self.peekHold, let w = e.window, NSApp.modalWindow == nil, w.attachedSheet == nil, !w.isSheet { self.closePeek(); return nil }
                 // Return opens the photo the arrow keys stopped at in People.
                 if let self, e.keyCode == 36, self.page == .people, self.path.isEmpty, self.photo == nil, self.shown == nil, self.peek == nil, let p = self.pointed, let w = e.window, NSApp.modalWindow == nil, w.attachedSheet == nil, !w.isSheet, NameBox.free(w, over: true) { self.attempt { self.photo = try self.lib.photo(p) }; return nil }
                 guard let self, let n = e.charactersIgnoringModifiers.flatMap(Int.init), (0...5).contains(n), e.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]), let w = e.window, NSApp.modalWindow == nil, w.attachedSheet == nil, !w.isSheet || self.photo != nil,
@@ -265,8 +271,11 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
     /// Who an unnamed face probably is, unless that person is already named in the photo as often as possible.
     func guess(_ f: FaceRow, _ all: [FaceRow]) -> String? { f.suggestion.flatMap { p in Library.complete(all).contains(p) ? nil : people.first { $0.id == p }.map { $0.name + "?" } } }
     /// In use: the pointer is in the preview, or a name is being typed there.
-    private var peekBusy: Bool { peekInside || peekHold || !peekText.isEmpty }
+    private var peekBusy: Bool { peekInside || peekHold || !peekText.isEmpty || big }
+    /// The Hover switch.
+    static var hovering: Bool { UserDefaults.standard.object(forKey: "hover") as? Bool ?? true }
     func hover(_ face: Int64, group: Int64?, _ anchor: CGRect) {
+        if big || !Self.hovering { return }
         if peekID == face || NSEvent.mouseLocation == rested { return }
         rested = nil; led = false; peekTask?.cancel(); peekID = face; if peek?.face.id == face { closeTask?.cancel(); return }
         peekTask = Task {
@@ -276,7 +285,7 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
             if !Task.isCancelled, peekID == face, !peekBusy { closeTask?.cancel(); peek = Peek(face: f, group: group, anchor: anchor, img: img) }
         }
     }
-    func unhover(_ face: Int64) { if peekID == face { peekTask?.cancel(); peekID = nil; closeSoon() } }
+    func unhover(_ face: Int64) { if !big, peekID == face { peekTask?.cancel(); peekID = nil; closeSoon() } }
     func inside(_ on: Bool) { peekInside = on; if on { closeTask?.cancel(); if led { led = false; peekID = nil } } else { closeSoon() } }
     /// Leaves time to move from the face into the preview.
     private func closeSoon() {
@@ -316,7 +325,7 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
         }
         return true
     }
-    func closePeek() { peekTask?.cancel(); closeTask?.cancel(); peek = nil; peekText = ""; peekInside = false; peekHold = false; rested = NSEvent.mouseLocation }
+    func closePeek() { peekTask?.cancel(); closeTask?.cancel(); peek = nil; big = false; peekText = ""; peekInside = false; peekHold = false; rested = NSEvent.mouseLocation }
     func rest() { rested = NSEvent.mouseLocation }
 
     // MARK: jobs
