@@ -1,0 +1,216 @@
+import FaceTagCore
+import SwiftUI
+
+struct PeopleView: View {
+    @Environment(Model.self) private var m
+    @State private var search = ""
+    @State private var chosen = Set<Int64>()
+    @State private var bySize = true
+    @AppStorage("showSingles") private var singles = true
+    @AppStorage("showNobody") private var nobody = true
+    @State private var left: [PhotoRow] = []       // photos without a face or a name
+    @State private var renaming: PersonRow?
+    @State private var deleting: PersonRow?
+    @State private var across = 5
+    @State private var cursor: Stop?         // where the arrow keys are
+    @State private var me = UUID()
+    /// Something the arrow keys stop at: a group or a person with a preview, or a photo without anyone.
+    struct Stop: Equatable { let key: String; var card: Card?, photo: Int64? }
+    let grid = [GridItem(.adaptive(minimum: 132), spacing: 14, alignment: .top)]
+    var body: some View {
+        let q = search.trimmingCharacters(in: .whitespaces)
+        let named = m.people.filter { $0.photos > 0 && (q.isEmpty || $0.name.localizedStandardContains(q)) }.sorted { bySize ? $0.photos > $1.photos : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let big = m.groups.filter { $0.faces > 1 && (q.isEmpty || $0.suggestedName?.localizedStandardContains(q) == true) }, small = m.groups.filter { $0.faces == 1 && (q.isEmpty || $0.suggestedName?.localizedStandardContains(q) == true) }, rest = q.isEmpty ? left : []
+        let cards = (big + (singles ? small : [])).map { Card(face: $0.cover, group: $0.id) }
+        let stops = [big.map { Stop(key: $0.key, card: Card(face: $0.cover, group: $0.id)) }, singles ? small.map { Stop(key: $0.key, card: Card(face: $0.cover, group: $0.id)) } : [],
+                     named.map { p in Stop(key: p.key, card: p.cover.map { Card(face: $0, group: nil) }) }, nobody ? rest.map { Stop(key: $0.key, photo: $0.id) } : []]
+        ScrollViewReader { to in ScrollView {
+            LazyVGrid(columns: grid, alignment: .leading, spacing: 18) {
+                Section { ForEach(big, id: \.key) { g in card(g) } } header: { header("Who is this?", big.isEmpty ? (m.roots.isEmpty ? "Scan a folder to find faces." : m.scanning != nil ? "Groups appear here while the scan runs." : !small.isEmpty ? "No groups, only the single faces below." : rest.isEmpty ? "Every face has a name or was ignored." : "Every face that was found has a name or was ignored. The photos below have none yet.") : "\(big.count) \(big.count == 1 ? "group" : "groups"). Point at one to name it, or open it to check the faces first.") }
+                if !small.isEmpty { Section { if singles { ForEach(small, id: \.key) { g in card(g) } } } header: { HStack { header("Single faces", "\(small.count) unnamed \(small.count == 1 ? "face that matches" : "faces that match") no other unnamed face"); Button(singles ? "Hide" : "Show") { singles.toggle() }.help(singles ? "Hide the single faces" : "Show the single faces, so you can name or ignore them") } } }
+                Section { ForEach(named, id: \.key) { p in card(p, p.photos == 1 ? "1 photo" : "\(p.photos) photos") } } header: { header("People", named.isEmpty ? (m.scanning != nil ? "Nobody in this folder yet." : "Nobody named yet.") : "\(named.count) named") }
+                if !rest.isEmpty { Section { if nobody { ForEach(rest, id: \.key) { p in Button { m.closePeek(); m.photo = p } label: { PhotoTile(photo: p, on: cursor?.photo == p.id, hint: "Click to open it, then drag a box around a face or add who is there") }.buttonStyle(.plain).onHover { if $0 { m.pointed = p.id; cursor = Stop(key: p.key, photo: p.id) } else if m.pointed == p.id { m.pointed = nil } } } } } header: { HStack { header("Photos without anyone", "\(rest.count) \(rest.count == 1 ? "photo" : "photos") with no face and no name\(m.scanning != nil ? " so far" : ""). Click one to add who is there."); Button(nobody ? "Hide" : "Show") { nobody.toggle() }.help(nobody ? "Hide the photos without anyone" : "Show the photos without a face or a name") } } }
+            }.padding(20)
+        }.onChange(of: m.follow) { if let g = m.follow?.group { to.scrollTo("group \(g)") } }.onChange(of: cursor) { if let cursor { to.scrollTo(cursor.key) } }
+            .onGeometryChange(for: Int.self) { max(1, Int(($0.size.width - 40 + 14) / 146)) } action: { across = $0 } }
+        .onChange(of: stops, initial: true) { m.walk(.people, me) { go(stops, $0, $1) } }.onDisappear { m.walk(.people, me, nil) }
+        .onChange(of: cards, initial: true) { if m.path.isEmpty { m.cards = cards } }.onChange(of: m.path) { if m.path.isEmpty { m.cards = cards } }
+        .navigationTitle("People").searchable(text: $search, prompt: "Name")
+        .toolbar { Picker("Sort", selection: $bySize) { Text("Most photos").tag(true); Text("Name").tag(false) }.pickerStyle(.menu).help("Order of the people you have named"); Button("Group Again", systemImage: "arrow.triangle.2.circlepath") { m.regroup() }.disabled(m.busy != nil).help("Group unnamed faces again and refresh suggestions") }
+        .safeAreaInset(edge: .bottom) {
+            if !chosen.isEmpty { HStack { Text("\(chosen.count) groups selected"); Button("Clear") { chosen = [] }.help("Deselect all groups"); Spacer(); Button("Merge") { if m.act({ try m.lib.merge(groups: ordered()) }) { chosen = [] } }.disabled(chosen.count < 2).help("Join the selected groups into one. They stay unnamed."); NameField(button: "Name All", tip: "Give every face in the selected groups this name") { n in let ok = m.act { try m.lib.name(try chosen.flatMap { try m.lib.faces(group: $0).map(\.id) }, n) }; if ok { chosen = [] }; return ok } }.padding(12).background(Theme.panel) }
+        }
+        .renames($renaming).deletes($deleting)
+        .onAppear(perform: load)
+        .onChange(of: m.version) { load(); chosen.formIntersection(m.groups.map(\.id)) }
+    }
+    func go(_ s: [[Stop]], _ x: Int, _ y: Int) {
+        let all = s.flatMap { $0 }; if all.isEmpty { return }
+        // From the preview that is open, also if the pointer opened it.
+        let now = m.peek.flatMap { p in all.firstIndex { $0.card?.face == p.face.id && $0.card?.group == p.group } } ?? cursor.flatMap { c in all.firstIndex { $0.key == c.key } }
+        let j = now.map { Placing.step(s.map(\.count), across: across, from: $0, right: x, down: y) } ?? 0; if j == now, m.peek != nil || all[j].photo != nil { return }
+        cursor = all[j]; m.pointed = all[j].photo
+        if let c = all[j].card { m.show(c) } else { m.closePeek() }
+    }
+    func load() { m.attempt { left = try m.lib.photos().filter(\.nobody) } }
+    func ordered() -> [Int64] { m.groups.map(\.id).filter(chosen.contains) }
+    func header(_ t: String, _ s: String) -> some View { HStack(alignment: .firstTextBaseline) { Text(t).font(.title2.bold()); Text(s).foregroundStyle(Theme.dim); Spacer() }.padding(.top, 6) }
+    func card(_ p: PersonRow, _ note: String) -> some View {
+        Button { m.path.append(.person(p.id)) } label: { VStack(spacing: 4) { Thumb(face: p.cover, size: 120); Text(p.name).fontWeight(.medium).lineLimit(1); Text(note).font(.caption).foregroundStyle(Theme.dim) } }.buttonStyle(.plain).peeks(p.cover, m).help("\(p.name), \(note)\nClick to see all faces. Right-click to rename.")
+            .contextMenu { Button("Rename…") { m.closePeek(); renaming = p }.help("Change the name of this person on all faces"); Button("Delete Name…") { m.closePeek(); deleting = p }.help("Take this name off every photo and out of the list"); Button("Show Faces") { m.path.append(.person(p.id)) }.help("See all faces of this person") }
+    }
+    func card(_ g: GroupRow) -> some View {
+        VStack(spacing: 4) {
+            Button { m.path.append(.group(g.id)) } label: { Thumb(face: g.cover, size: 120) }.buttonStyle(.plain).help("\(g.suggestedName.map { "Maybe \($0)" } ?? "Unnamed"), \(g.faces == 1 ? "1 face" : "\(g.faces) faces")\nClick to check the faces and name them")
+                .overlay(alignment: .topTrailing) { Button { chosen.formSymmetricDifference([g.id]) } label: { Image(systemName: chosen.contains(g.id) ? "checkmark.circle.fill" : "circle").font(.title3).foregroundStyle(.white, chosen.contains(g.id) ? Theme.orange : .black.opacity(0.35)).shadow(color: .black.opacity(0.7), radius: 2) }.buttonStyle(.plain).padding(6).accessibilityLabel("Select group").help(chosen.contains(g.id) ? "Deselect this group" : "Select this group, to merge it or name several at once") }
+                .peeks(g.cover, group: g.id, m)
+            if let n = g.suggestedName { Text("\(n)?").fontWeight(.medium).foregroundStyle(Theme.orange).lineLimit(1) }
+            Text(g.photos == 1 ? "1 photo" : "\(g.photos) photos").font(.caption).foregroundStyle(Theme.dim)
+        }
+        .contextMenu { Button(g.faces == 1 ? "Ignore Face" : "Ignore \(g.faces) Faces") { m.act { try m.lib.ignore(try m.lib.faces(group: g.id).map(\.id)) } }.help("Stop offering this for naming. Find it again in Photos, Ignored.") }
+    }
+}
+
+/// People and groups are numbered separately but share one grid, so each needs a key of its own there.
+private extension PersonRow { var key: String { "person \(id)" } }
+private extension PhotoRow { var key: String { "photo \(id)" } }
+private extension GroupRow { var key: String { "group \(id)" } }
+
+/// All faces of one group or person. Groups start fully selected; people start with nothing selected.
+struct FacesView: View {
+    @Environment(Model.self) private var m
+    @Environment(\.dismiss) private var dismiss
+    let opened: Opened
+    @State private var faces: [FaceRow] = []
+    @State private var picked = Selection()
+    @State private var loaded = false
+    @State private var later: [Int64] = []        // the groups after this one
+    @State private var rename = false
+    @State private var deleting: PersonRow?
+    @State private var newName = ""
+    var person: PersonRow? { if case .person(let id) = opened { return m.people.first { $0.id == id } }; return nil }
+    var group: GroupRow? { if case .group(let id) = opened { return m.groups.first { $0.id == id } }; return nil }
+    var body: some View {
+        VStack(spacing: 0) {
+            FaceGrid(faces: faces, picked: $picked, flag: person == nil)
+            Divider()
+            HStack {
+                Text("\(picked.ids.count) of \(faces.count) selected").monospacedDigit()
+                Button("All") { picked = Selection(Set(faces.map(\.id))) }.help("Select every face shown here"); Button("None") { picked = Selection() }.help("Select nothing")
+                Spacer()
+                if let p = person {
+                    Button("Not \(p.name)") { m.act { try m.lib.reject(ids, person: p.id) } }.disabled(picked.ids.isEmpty).help("The selected faces are not \(p.name). They become unnamed again.")
+                    NameField(button: "Move to Name", tip: "Give the selected faces this name instead", disabled: picked.ids.isEmpty) { n in m.act { try m.lib.name(ids, n) } }
+                } else {
+                    Button("Ignore") { m.act { try m.lib.ignore(ids) } }.disabled(picked.ids.isEmpty).help("Hide faces you do not want to name")
+                    Button("Split Off") { m.act { try m.lib.split(ids) } }.disabled(picked.ids.isEmpty || picked.ids.count == faces.count).help("Move the selected faces to a new group")
+                    if let n = group?.suggestedName { Button("Yes, \(n)") { m.act { try m.lib.name(ids, n) } }.buttonStyle(Prominent()).disabled(picked.ids.isEmpty).help("Name the selected faces \(n)") }
+                    NameField(button: "Name \(picked.ids.count) Faces", tip: "Give the selected faces this name", disabled: picked.ids.isEmpty) { n in m.act { try m.lib.name(ids, n) } }
+                }
+            }.padding(12).background(Theme.panel)
+        }
+        .navigationTitle(person?.name ?? "Unnamed group")
+        .toolbar { if let p = person { Button("Rename") { newName = p.name; rename = true }.help("Change the name of this person on all faces"); Button("Delete Name") { deleting = p }.help("Take this name off every photo and out of the list") } }
+        .deletes($deleting)
+        .alert("Rename", isPresented: $rename) { TextField("Name", text: $newName); Button("Rename") { if let p = person { let n = newName; if m.act({ try m.lib.rename(person: p.id, to: n) }), !m.people.contains(where: { $0.id == p.id }) { dismiss() } } }; Button("Cancel", role: .cancel) {} } message: { Text("Using a name you already have joins the two people.") }
+        .onAppear(perform: load).onChange(of: m.version) { load() }
+        .onChange(of: faces.map(\.id), initial: true) { m.cards = person == nil ? faces.map { Card(face: $0.id, group: nil) } : [] }
+    }
+    var ids: [Int64] { faces.map(\.id).filter(picked.ids.contains) }
+    func load() {
+        let was = faces.first
+        m.attempt { switch opened { case .person(let i): faces = try m.lib.faces(person: i); case .group(let i): faces = try m.lib.faces(group: i) } }
+        if !loaded { picked = Selection(person == nil ? Set(faces.map(\.id)) : []); loaded = true } else { picked.refresh(faces.map(\.id)) }
+        if case .group(let g) = opened, let i = m.groups.firstIndex(where: { $0.id == g }) { let one = m.groups[i].faces == 1; later = (m.groups[(i + 1)...] + m.groups[..<i]).filter { ($0.faces == 1) == one }.map(\.id) }
+        guard faces.isEmpty else { return }
+        // The user named or ignored the last ones: on to the next group. If a scan regrouped them, back to the page.
+        if let was, let f = try? m.lib.face(was.id), f.confirmed || f.ignored, let n = later.first(where: { x in m.groups.contains { $0.id == x } }) { m.path = [.group(n)] } else { dismiss() }
+    }
+}
+
+struct FaceGrid: View {
+    @Environment(Model.self) private var m
+    let faces: [FaceRow]; @Binding var picked: Selection; var flag = false, score = false
+    @State private var across = 6
+    @State private var last: Int64?          // where the arrow keys are
+    @State private var me = UUID()
+    var body: some View {
+        let twice = Set(Dictionary(grouping: faces, by: \.photo).values.filter { g in g.count > (Set(g.map(\.person)).count == 1 && g[0].confirmed ? Library.limit(g[0].name ?? "") : 1) }.flatMap { $0.map(\.id) })
+        ScrollViewReader { to in ScrollView { LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 10)], spacing: 10) { ForEach(faces) { f in cell(f, twice.contains(f.id)) } }.padding(16) }.onChange(of: m.follow) { if let c = m.follow, c.group == nil { to.scrollTo(c.face) } }.onGeometryChange(for: Int.self) { max(1, Int(($0.size.width - 32 + 10) / 114)) } action: { across = $0 } }
+            .onChange(of: faces.map(\.id), initial: true) { _, ids in m.walk(.faces, me) { go(ids, $0, $1) } }.onDisappear { m.walk(.faces, me, nil) }
+    }
+    func go(_ ids: [Int64], _ x: Int, _ y: Int) {
+        if ids.isEmpty { return }; let now = (m.peek?.face.id).flatMap(ids.firstIndex) ?? last.flatMap(ids.firstIndex)
+        let j = now.map { Placing.step([ids.count], across: across, from: $0, right: x, down: y) } ?? 0; if j == now, m.peek != nil { return }
+        last = ids[j]; m.show(Card(face: ids[j], group: nil))
+    }
+    func cell(_ f: FaceRow, _ twice: Bool) -> some View {
+        let on = picked.ids.contains(f.id), note = score ? String(format: "%.2f", f.score) : twice ? "Same photo" : flag && f.fit < 0.45 ? "Check" : ""
+        return Button {
+            picked.click(f.id, shift: NSEvent.modifierFlags.contains(.shift), order: faces.map(\.id))
+        } label: {
+            Thumb(face: f.id, size: 100).opacity(on ? 1 : 0.45)
+                .overlay { RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(on ? Theme.orange : .clear, lineWidth: 3) }
+                .overlay(alignment: .bottomLeading) { if !note.isEmpty { Text(note).font(.caption2).padding(.horizontal, 5).padding(.vertical, 2).background(score ? Theme.panel.opacity(0.85) : Theme.warn, in: RoundedRectangle(cornerRadius: Theme.radius)).foregroundStyle(score ? Theme.text : .black).padding(5) } }
+        }
+        .buttonStyle(.plain).peeks(f.id, m).accessibilityLabel(on ? "Selected face" : "Face not selected").help(f.tip(nil, "Click to \(on ? "deselect" : "select"). Shift-click selects a range.") + (score ? "\nThe number shows similarity, not certainty." : note == "Same photo" ? "\nSame photo: another face here is in the same photo, so they are probably not one person, unless it is a collage." : note == "Check" ? "\nCheck: this face fits the others less well." : ""))
+        .contextMenu { Button("Show Whole Photo") { m.attempt { m.photo = try m.lib.photo(f.photo) } }.help("Open the photo this face is in"); if !f.confirmed { Button(f.ignored ? "Restore Face" : "Ignore Face") { m.act { try m.lib.ignore([f.id], !f.ignored) } }.help(f.ignored ? "Offer this face for naming again" : "Stop offering this face for naming") }; Button("Delete Tag", role: .destructive) { m.act { try m.lib.delete([f.id]) } }.help(DeleteChip.help); if f.confirmed { Button("Do Not Use for Matching") { m.act { try m.lib.useAsExample([f.id], false) } }.help("Do not compare new faces with this one, for example because it is blurred"); Button("Use for Matching") { m.act { try m.lib.useAsExample([f.id], true) } }.help("Compare new faces with this one") } }
+    }
+}
+
+/// Faces to decide about, in the Photos page: those that look like someone already named, or the ignored ones. Nothing here is a tag
+/// until it is confirmed.
+struct FaceListView: View {
+    @Environment(Model.self) private var m
+    let list: FaceList, search: String
+    @State private var sets: [(PersonRow, [FaceRow])] = []
+    @State private var ignored: [FaceRow] = []
+    @State private var later: [Int64] = []       // the people after this one
+    @State private var at: Int64?            // the person asked about
+    @State private var picked = Selection()
+    var body: some View {
+        let cur = list == .likely ? sets.first { $0.0.id == at } : nil, faces = shown
+        HStack(spacing: 0) {
+            if list == .likely, !sets.isEmpty {
+                List(selection: $at) { ForEach(sets, id: \.0.id) { s in HStack { Thumb(face: s.0.cover, size: 36); Text("\(s.0.name)?") }.badge(s.1.count).tag(s.0.id).help("\(s.1.count == 1 ? "1 face" : "\(s.1.count) faces") that may be \(s.0.name)") } }.scrollContentBackground(.hidden).frame(width: 220)
+                Divider()
+            }
+            VStack(spacing: 0) {
+                if faces.isEmpty { ContentUnavailableView("No faces here", systemImage: "person.crop.square", description: Text(search.isEmpty ? "Choose another filter above." : "Nothing matches “\(search)”.")).frame(maxWidth: .infinity, maxHeight: .infinity) }
+                else {
+                    HStack { if let p = cur?.0 { Thumb(face: p.cover, size: 64).help("\(p.name), to compare with the faces below"); VStack(alignment: .leading) { Text("Are these \(p.name)?").font(.title3.bold()); Text("Click the right ones. The number shows similarity, not certainty.").foregroundStyle(Theme.dim) } } else { VStack(alignment: .leading) { Text("Ignored faces").font(.title3.bold()); Text("Not offered for naming. Restore the ones you want to name.").foregroundStyle(Theme.dim) } }; Spacer() }.padding(12)
+                    FaceGrid(faces: faces, picked: $picked, score: list == .likely); Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("\(picked.ids.count) of \(faces.count) selected").monospacedDigit().fixedSize(); Button("All") { picked = Selection(Set(faces.map(\.id))) }.help("Select every face shown here").fixedSize(); Button("None") { picked = Selection() }.help("Select nothing").fixedSize(); Spacer(minLength: 8)
+                            if let p = cur?.0 { ViewThatFits(in: .horizontal) { answer(p, "Not \(p.name)", "Yes, \(p.name)"); answer(p, "No", "Yes") }.layoutPriority(1) }
+                            else { Button("Restore") { m.act { try m.lib.ignore(ids, false) } }.disabled(picked.ids.isEmpty).help("Offer the selected faces for naming again") }
+                        }
+                        // A row of its own, always: moving the box when the names beside it change would lose what is typed.
+                        if cur != nil { NameField(button: "Someone Else", tip: "Give the selected faces this name instead", disabled: picked.ids.isEmpty) { n in m.act { try m.lib.name(ids, n) } } }
+                    }.padding(12).background(Theme.panel)
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear(perform: load).onChange(of: m.version) { load() }.onChange(of: search) { load() }.onChange(of: at) { picked = Selection(); let ids = sets.map(\.0.id); if let i = ids.firstIndex(where: { $0 == at }) { later = Array(ids[(i + 1)...]) } }
+        .onChange(of: sets.flatMap { $0.1.map(\.id) }, initial: true) { m.cards = list == .likely ? sets.flatMap { $0.1.map { Card(face: $0.id, group: nil) } } : [] }
+        .onChange(of: m.follow) { if let f = m.follow?.face, let s = sets.first(where: { $0.1.contains { $0.id == f } }) { at = s.0.id } }        // a preview went on to the next person
+    }
+    func load() {
+        let q = search.trimmingCharacters(in: .whitespaces); func fits(_ s: String) -> Bool { q.isEmpty || s.localizedStandardContains(q) }
+        m.attempt {
+            if list == .likely { sets = try m.lib.suggestions().compactMap { p, f in let k = fits(p.name) ? f : f.filter { fits($0.file) }; return k.isEmpty ? nil : (p, k) } } else { ignored = try m.lib.ignored().filter { fits($0.file) } }
+        }
+        if !sets.contains(where: { $0.0.id == at }) { at = later.first { p in sets.contains { $0.0.id == p } } ?? sets.first?.0.id }        // on to the next person
+        let ids = sets.map(\.0.id); if let i = ids.firstIndex(where: { $0 == at }) { later = Array(ids[(i + 1)...]) }
+        picked.refresh(shown.map(\.id))
+    }
+    func answer(_ p: PersonRow, _ no: String, _ yes: String) -> some View {
+        HStack {
+            Button(no) { m.act { try m.lib.reject(ids, person: p.id) } }.disabled(picked.ids.isEmpty).help("The selected faces are not \(p.name). FaceTag will not suggest it for them again.")
+            Button(yes) { m.act { try m.lib.name(ids, p.name) } }.disabled(picked.ids.isEmpty).buttonStyle(Prominent()).keyboardShortcut(.return, modifiers: .command).help("Name the selected faces \(p.name) (Command-Return)")
+        }.fixedSize()
+    }
+    var shown: [FaceRow] { list == .ignored ? ignored : sets.first { $0.0.id == at }?.1 ?? [] }
+    var ids: [Int64] { shown.map(\.id).filter(picked.ids.contains) }
+}
