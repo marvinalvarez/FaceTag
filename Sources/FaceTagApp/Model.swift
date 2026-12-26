@@ -2,7 +2,7 @@ import AppKit
 import FaceTagCore
 import SwiftUI
 
-enum Page: Hashable { case people, photos, write, reports }
+enum Page: Hashable { case people, photos, write, reports, folder(Int64) }
 /// Lists of faces in the Photos page, beside its filters for photos.
 enum FaceList: String, CaseIterable { case likely = "Suggestions", ignored = "Ignored" }
 enum Opened: Hashable { case person(Int64), group(Int64) }
@@ -40,6 +40,8 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
     var shown: SavedReport?
     var error: String?
     var photo: PhotoRow?
+    var startFace: Int64?          // the face to choose when that photo opens
+    var finished: [Notice] = []     // what finished in the background, the newest first
     var moved: [Int64: Int] = [:]        // per folder: photos that are no longer where they were scanned
     var later: [Int64: Int] = [:]        // per folder: "Remind Me Later" was pressed at this number; forgotten when FaceTag closes
     var version = 0  // bumped after every change so open pages reload
@@ -50,7 +52,8 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
     var big = false          // the preview fills the window
     var peek: Peek?          // large preview of the face under the pointer
     let lib: Library
-    private let dbPath: String, model: URL
+    let dbPath: String
+    private let model: URL
     private var control: RunControl?
     private var writeControl: RunControl?
     private let thumbs = NSCache<NSNumber, NSImage>()
@@ -90,6 +93,7 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
             let n = o.count > 1 ? Int64(o[1]) ?? 0 : 0
             if k == "review" { list = .likely; if n > 0 { hover(n, group: nil, CGRect(x: 520, y: 200, width: 100, height: 100)) } } else if k == "ignored" { list = .ignored }
             page = ["review": .photos, "ignored": .photos, "photos": .photos, "write": .write, "reports": .reports][k] ?? .people
+            if k == "folder" { page = .folder(n) }
             if k == "group" { path = [.group(n)] } else if k == "person" { path = [.person(n)] } else if k == "photo" { photo = try? lib.photo(n) } else if k == "log", let r = roots.first { scan(r.path); hover = true } else if k == "peek" { hover(n, group: groups.first { $0.cover == n }?.id, CGRect(x: 250, y: 300, width: 120, height: 120)) } else if k == "report" { shown = try? reports().first { $0.id == n } }
         }
     }
@@ -336,11 +340,19 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
         let p = dbPath, m = model
         Task {
             let r = await Task.detached { () -> Result<(Int64, RunReport), Error> in Result { let db = try Database(path: p); return work(Runs(db: db, model: m), c) } }.value
-            photos.removeAllObjects(); tiles.removeAllObjects(); busy = nil; control = nil; scanning = nil; hover = false; thumbs.removeAllObjects(); changes += 1; reload()
-            if !queue.isEmpty, case .success(let (_, rep)) = r, rep.kind == "scan", rep.status.hasPrefix("completed") { return scan(queue.removeFirst()) }
+            photos.removeAllObjects(); tiles.removeAllObjects(); busy = nil; control = nil; scanning = nil; hover = false; thumbs.removeAllObjects(); changes += 1
+            var removed = 0
+            if case .success(let (_, rep)) = r, rep.kind == "scan", rep.status.hasPrefix("completed"), !rep.next.contains(where: { $0.hasPrefix("Part of the folder could not be read") }) {
+                attempt { if let root = try lib.roots().first(where: { $0.path == FaceTagCore.Scanner.clean(rep.folder) }) { removed = try FaceTagCore.Scanner(db: lib.db).forgetMissing(root: root.id).count } }
+            }
+            reload()
+            if !queue.isEmpty, case .success(let (_, rep)) = r, rep.kind == "scan", rep.status.hasPrefix("completed") { tell(r, removed: removed); return scan(queue.removeFirst()) }
             queue = []
-            switch r { case .success(let (id, rep)): shown = SavedReport(id: id, root: roots.first { $0.path == rep.folder }?.id, report: rep); case .failure(let e): error = "\(e)" }
+            tell(r, removed: removed)
         }
+    }
+    private func tell(_ r: Result<(Int64, RunReport), Error>, removed: Int = 0) {
+        switch r { case .success(let (id, rep)): tell(id, rep, removed: removed); case .failure(let e): error = "\(e)" }
     }
     func addFolder() {
         let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = "Scan"; p.message = "Choose a folder of photos. FaceTag only reads it."
@@ -377,7 +389,7 @@ struct SavedReport: Identifiable { let id: Int64, root: Int64?, report: RunRepor
         Task {
             let r = await Task.detached { () -> Result<(Int64, RunReport), Error> in Result { work(Runs(db: try Database(path: p), model: m), c) } }.value
             writing = nil; writeControl = nil; changes += 1; reload()
-            switch r { case .success(let (id, rep)): shown = SavedReport(id: id, root: roots.first { $0.path == rep.folder }?.id, report: rep); case .failure(let e): error = "\(e)" }
+            tell(r)
         }
     }
     func write(_ items: [SidecarWriter.Item], _ root: RootRow) { sidecars("Writing names", items.count) { r, c in r.write(items, root: root, control: c) { d, _ in DispatchQueue.main.async { MainActor.assumeIsolated { self.written.done = d } } } } }

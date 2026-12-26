@@ -17,6 +17,7 @@ extension Library {
         let waiting = try db.run("SELECT photo_id,name,added FROM unsaved WHERE photo_id IN \(these)")
         let words = try db.run("SELECT photo_id,word,now FROM keyword WHERE photo_id IN \(these)")
         let marks = try db.run("SELECT stars,stars_c1,stars_file,cleared,id FROM photo WHERE id IN \(these)")
+        let fixes = try db.run("SELECT photo_id,how FROM box_fix WHERE photo_id IN \(these)")
         var folders = SidecarName.Folders(root.path)
         try db.transaction {
             for p in photos {
@@ -32,7 +33,7 @@ extension Library {
                     }
                 }
                 try db.run("UPDATE face SET person_id=NULL,confirmed=0,suggested_id=NULL,cluster_id=coalesce(cluster_id,(SELECT coalesce(max(cluster_id),0)+1 FROM face)) WHERE photo_id=? AND confirmed=1", [.int(p.id)])
-                for q in ["DELETE FROM photo_person", "DELETE FROM keyword", "DELETE FROM unsaved"] { try db.run("\(q) WHERE photo_id=?", [.int(p.id)]) }
+                for q in ["DELETE FROM photo_person", "DELETE FROM keyword", "DELETE FROM unsaved", "DELETE FROM box_fix"] { try db.run("\(q) WHERE photo_id=?", [.int(p.id)]) }
                 try db.run("UPDATE photo SET stars=NULL,stars_c1=NULL,stars_file=NULL,cleared=0 WHERE id=?", [.int(p.id)])
             }
         }
@@ -45,6 +46,7 @@ extension Library {
             for q in ["DELETE FROM photo_person", "DELETE FROM keyword"] { try db.run("\(q) WHERE photo_id IN \(these)") }
             for t in tags { try db.run("INSERT OR IGNORE INTO photo_person VALUES(?,?)", t) }
             for w in words { try db.run("INSERT OR IGNORE INTO keyword VALUES(?,?,?)", w) }
+            for f in fixes { try db.run("INSERT OR REPLACE INTO box_fix VALUES(?,?)", f) }
             for m in marks { try db.run("UPDATE photo SET stars=?,stars_c1=?,stars_file=?,cleared=? WHERE id=?", m) }
             try db.run("DELETE FROM unsaved WHERE photo_id IN \(these)")        // last: putting the names back noted them again
             for w in waiting { try db.run("INSERT OR IGNORE INTO unsaved VALUES(?,?,?)", w) }

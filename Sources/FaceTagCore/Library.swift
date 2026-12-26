@@ -74,14 +74,14 @@ public final class Library {
     public func people() throws -> [PersonRow] {
         try db.run("""
             SELECT p.id,p.name,(SELECT count(*) FROM face WHERE person_id=p.id AND confirmed=1),
-            (SELECT count(*) FROM photo q JOIN library_root r ON r.id=q.root_id AND r.removed=0 WHERE q.id IN (SELECT photo_id FROM face WHERE person_id=p.id AND confirmed=1 UNION SELECT photo_id FROM photo_person WHERE person_id=p.id)),
+            (SELECT count(*) FROM photo q JOIN library_root r ON r.id=q.root_id AND r.removed=0 WHERE q.missing=0 AND q.id IN (SELECT photo_id FROM face WHERE person_id=p.id AND confirmed=1 UNION SELECT photo_id FROM photo_person WHERE person_id=p.id)),
             (SELECT f.id FROM face f JOIN photo q ON q.id=f.photo_id JOIN library_root r ON r.id=q.root_id WHERE f.person_id=p.id AND f.confirmed=1 ORDER BY r.removed=0 AND q.missing=0 DESC,f.quality DESC LIMIT 1) FROM person p ORDER BY p.name COLLATE NOCASE
             """).map { PersonRow(id: $0[0].i, name: $0[1].s, faces: Int($0[2].i), photos: Int($0[3].i), cover: $0[4].isNull ? nil : $0[4].i) }
     }
 
     public func groups(minFaces: Int = 1) throws -> [GroupRow] {
         try db.run("""
-            WITH u AS (SELECT f.* FROM face f JOIN photo p ON p.id=f.photo_id WHERE f.confirmed=0 AND f.ignored=0 AND f.cluster_id IS NOT NULL AND \(Self.listed)),
+            WITH u AS (SELECT f.* FROM face f JOIN photo p ON p.id=f.photo_id WHERE f.confirmed=0 AND f.ignored=0 AND f.cluster_id IS NOT NULL AND p.missing=0 AND \(Self.listed)),
             best AS (SELECT cluster_id,id,row_number() OVER (PARTITION BY cluster_id ORDER BY quality DESC) k FROM u),
             hint AS (SELECT cluster_id,suggested_id,count(*) n,row_number() OVER (PARTITION BY cluster_id ORDER BY count(*) DESC) k FROM u WHERE suggested_id IS NOT NULL GROUP BY cluster_id,suggested_id),
             g AS (SELECT cluster_id,count(*) n,count(DISTINCT photo_id) m FROM u GROUP BY cluster_id HAVING count(*)>=?)
@@ -97,15 +97,15 @@ public final class Library {
             .map { FaceRow(id: $0[0].i, photo: $0[1].i, file: $0[2].s, box: CGRect(x: $0[3].d, y: $0[4].d, width: $0[5].d, height: $0[6].d), person: $0[7].isNull ? nil : $0[7].i, name: $0[8].isNull ? nil : $0[8].s,
                            confirmed: $0[9].i == 1, fit: $0[10].d, suggestion: $0[11].isNull ? nil : $0[11].i, score: $0[12].d, ignored: $0[13].i == 1, manual: $0[14].i == 1) }
     }
-    public func faces(group: Int64) throws -> [FaceRow] { try faces("f.cluster_id=? AND f.confirmed=0 AND f.ignored=0 AND \(Self.listed) ORDER BY f.fit,f.id", [.int(group)]) }
+    public func faces(group: Int64) throws -> [FaceRow] { try faces("f.cluster_id=? AND f.confirmed=0 AND f.ignored=0 AND p.missing=0 AND \(Self.listed) ORDER BY f.fit,f.id", [.int(group)]) }
     /// Only from folders in the list.
     public func faces(person: Int64) throws -> [FaceRow] { try faces("f.person_id=? AND f.confirmed=1 AND p.missing=0 AND \(Self.listed) ORDER BY p.rel_path", [.int(person)]) }
     public func faces(photo: Int64) throws -> [FaceRow] { try faces("f.photo_id=? AND f.ignored<>2 ORDER BY f.x", [.int(photo)]) }
     public func face(_ id: Int64) throws -> FaceRow? { try faces("f.id=?", [.int(id)]).first }
-    public func ignored() throws -> [FaceRow] { try faces("f.ignored=1 AND \(Self.listed) ORDER BY f.id", []) }
+    public func ignored() throws -> [FaceRow] { try faces("f.ignored=1 AND p.missing=0 AND \(Self.listed) ORDER BY f.id", []) }
     /// Unnamed faces that look like someone already named, best first.
     public func suggestions() throws -> [(PersonRow, [FaceRow])] {
-        let all = Dictionary(grouping: try faces("f.confirmed=0 AND f.ignored=0 AND f.suggested_id IS NOT NULL AND \(Self.listed) ORDER BY f.score DESC", []), by: { $0.suggestion! })
+        let all = Dictionary(grouping: try faces("f.confirmed=0 AND f.ignored=0 AND f.suggested_id IS NOT NULL AND p.missing=0 AND \(Self.listed) ORDER BY f.score DESC", []), by: { $0.suggestion! })
         return try people().compactMap { p in all[p.id].map { (p, $0) } }
     }
     public func thumb(_ face: Int64) -> Data? { (try? db.run("SELECT thumb FROM face WHERE id=?", [.int(face)]))?.first?[0].b }

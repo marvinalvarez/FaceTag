@@ -69,6 +69,18 @@ public final class Scanner {
 
     public struct Listing { public var files = 0, seen = 0, added = 0, changed = 0, missing = 0, gone = 0, recognised = 0; public var complete = true }
 
+    /// As Synchronize does in LightCraft: a photo whose file is gone leaves the catalog, with its faces and tags. A file moved
+    /// inside the folder has been recognised by the listing before this, and keeps what was decided. Nothing is removed while
+    /// no photo of the folder can be seen, so that a share that is not connected empties nothing.
+    public func forgetMissing(root: Int64) throws -> [Int64] {
+        guard let folder = try db.run("SELECT path FROM library_root WHERE id=?", [.int(root)]).first?[0].s,
+              try db.int("SELECT count(*) FROM photo WHERE root_id=? AND missing=0", [.int(root)]) > 0 else { return [] }
+        let gone = try db.run("SELECT id,rel_path FROM photo WHERE root_id=? AND missing<>0", [.int(root)])
+            .filter { !FileManager.default.fileExists(atPath: folder + "/" + $0[1].s) }.map { $0[0].i }
+        try db.transaction { for id in gone { try db.run("DELETE FROM photo WHERE id=?", [.int(id)]) } }
+        return gone
+    }
+
     /// Updates the photo list. Photos are marked missing only after a complete listing, so a NAS dropout is not a deletion.
     public func list(_ folder: String) throws -> (Int64, Listing) {
         let root = Self.clean(folder)

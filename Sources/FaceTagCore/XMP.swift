@@ -24,11 +24,16 @@ public struct NamedRegion: Codable, Hashable, Sendable {
     func same(_ o: NamedRegion) -> Bool { name == o.name && abs(x - o.x) < 0.002 && abs(y - o.y) < 0.002 && abs(w - o.w) < 0.002 && abs(h - o.h) < 0.002 }
 }
 
+/// How to add a name to a file whose face boxes were stated for a picture of another shape than the photo. The user chooses.
+/// keep: the boxes there stay, and the new one is written the way they are. replace: they go. names: no box is written.
+public enum BoxFix: String, Sendable, CaseIterable { case keep, replace, names }
+
 /// What a sidecar should say about people.
 public struct PeopleTags: Equatable, Sendable {
     public var names: [String], regions: [NamedRegion], width: Int, height: Int
     public var pets: Set<String> = []        // which of the names are animals: under Pets instead of People, and not a person shown
     var orientation = 1                      // of the photo, as EXIF counts
+    public var fix: BoxFix?
     public init(names: [String], regions: [NamedRegion], width: Int, height: Int, pets: Set<String> = [], orientation: Int = 1) { self.pets = pets; self.orientation = orientation; self.names = names; self.regions = regions; self.width = width; self.height = height }
 }
 
@@ -133,6 +138,28 @@ public enum XMPEditor {
         return (try list("subject", dc), try list("hierarchicalSubject", lr), try list("PersonInImage", ext), r)
     }
 
+    /// The size the face boxes are stated for, if it is another shape than the photo as stored. `mark` is how Lightroom writes boxes on a
+    /// portrait photo: the size stated upright, the boxes on the photo as stored, each turned a quarter. A new box written the same way fits in.
+    static func otherShape(_ d: [XMLElement], width: Int, height: Int, orientation: Int) throws -> (dims: XMLElement, mark: String?)? {
+        guard width > 0, height > 0, let b = try property(d, "Regions", rs), let dims = child(b, "AppliedToDimensions", rs),
+              let w = field(dims, "w", dim).flatMap(Double.init), let h = field(dims, "h", dim).flatMap(Double.init), w > 0, h > 0,
+              abs(w / h - Double(width) / Double(height)) > 0.02 * w / h else { return nil }
+        let items = try child(b, "RegionList", rs).map { kids(try bag($0)) } ?? [], turns = Set(items.map { field($0, "Rotation", rs) ?? "" })
+        let turned = (orientation == 6 || orientation == 8) && abs(w / h - Double(height) / Double(width)) <= 0.02 * w / h
+        let quarter = turns.count == 1 && turns.first.flatMap(Double.init).map { abs(abs($0) - .pi / 2) < 0.01 } == true
+        return (dims, turned && quarter ? turns.first : nil)
+    }
+    static func otherShape(_ data: Data, width: Int, height: Int, orientation: Int) throws -> (dims: XMLElement, mark: String?)? {
+        try otherShape(try parse(data).1, width: width, height: height, orientation: orientation)
+    }
+
+    /// Changes a field of a structure where `field` found it.
+    private static func set(_ e: XMLElement, _ name: String, _ uri: String, _ value: String) {
+        if let a = e.attribute(forLocalName: name, uri: uri) { a.stringValue = value; return }
+        if let c = e.elements(forLocalName: name, uri: uri).first { c.stringValue = value; return }
+        for d in e.elements(forLocalName: "Description", uri: rdf) { set(d, name, uri, value) }
+    }
+
     /// Returns nil data when nothing needs to change. `session` is what Capture One knows about the photo; `people` are names that only FaceTag decides about.
     public static func merge(_ old: Data?, managed was: Managed, tags: PeopleTags) throws -> (data: Data?, managed: Managed, added: [String], removed: [String], session: [String]) { try merge(old, managed: was, tags: tags, session: nil, people: []) }
     static func merge(_ old: Data?, managed was: Managed, tags: PeopleTags, session: SessionInfo?, people: Set<String>, words: [String] = [], paths extra: [String] = []) throws -> (data: Data?, managed: Managed, added: [String], removed: [String], session: [String]) {
@@ -162,6 +189,8 @@ public enum XMPEditor {
         now.person = try list("PersonInImage", "Iptc4xmpExt", ext, persons, was.person)
 
         var box = try property(d, "Regions", rs), items: XMLElement? = nil
+        let other = try otherShape(d, width: tags.width, height: tags.height, orientation: tags.orientation)          // as the file came
+        var redrawn = false
         if let b = box, let l = child(b, "RegionList", rs) { items = try bag(l) }
         var gone: [(region: NamedRegion, li: XMLElement)] = []
         for li in items.map(kids) ?? [] {
@@ -175,8 +204,14 @@ public enum XMPEditor {
                 throw XMPConflict(description: "the sidecar already calls this face \(o.name), not \(r.name)")
             }
             guard tags.width > 0, tags.height > 0 else { continue }
-            if let b = box, let dims = child(b, "AppliedToDimensions", rs), let w = field(dims, "w", dim).flatMap(Double.init), let h = field(dims, "h", dim).flatMap(Double.init), w > 0, h > 0 {
-                if abs(w / h - Double(tags.width) / Double(tags.height)) > 0.02 * w / h { throw XMPConflict(description: "existing face boxes were made for an image of another shape") }
+            var mark: String?
+            if let other, !redrawn {
+                switch tags.fix {
+                case .names: continue
+                case .replace: set(other.dims, "w", dim, String(tags.width)); set(other.dims, "h", dim, String(tags.height)); redrawn = true
+                case .keep where other.mark != nil: mark = other.mark
+                default: throw XMPConflict(description: "existing face boxes were made for an image of another shape")
+                }
             }
             if box == nil {
                 let b = make(d[0], "mwg-rs", rs, "Regions"); attr(b, "Resource"); box = b; made.insert("Regions")
@@ -192,7 +227,7 @@ public enum XMPEditor {
             let li = make(items!, "rdf", rdf, "li"); attr(li, "Resource")
             _ = make(li, "mwg-rs", rs, "Name", r.name); _ = make(li, "mwg-rs", rs, "Type", pets.contains(r.name) ? "Pet" : "Face")
             // An upside-down photo has the same shape as an upright one, so LightCraft cannot tell that the box is meant for the file as stored.
-            if tags.orientation == 3 { _ = make(li, "mwg-rs", rs, "Rotation", "3.14159") }
+            if let t = mark ?? (tags.orientation == 3 ? "3.14159" : nil) { _ = make(li, "mwg-rs", rs, "Rotation", t) }
             let a = make(li, "mwg-rs", rs, "Area"); attr(a, "Resource")
             for (k, v) in [("x", r.x), ("y", r.y), ("w", r.w), ("h", r.h)] { _ = make(a, "stArea", area, k, String(format: "%.5f", locale: Locale(identifier: "en_US_POSIX"), v)) }
             _ = make(a, "stArea", area, "unit", "normalized")
@@ -207,7 +242,7 @@ public enum XMPEditor {
         var out = doc.xmlData(options: [.nodePreserveAll])
         // Foundation adds an XML declaration; keep the file's own style.
         if start.range(of: Data("<?xml ".utf8)) == nil, out.starts(with: Data("<?xml ".utf8)), let e = out.range(of: Data("?>".utf8)) { out = Data(out[e.upperBound...].drop { $0 == 10 }) }
-        try verify(start, out, managed: was, now: now, names: names + words.filter { !names.contains($0) }, persons: persons, paths: paths + extra, taken: taken)
+        try verify(start, out, managed: was, now: now, names: names + words.filter { !names.contains($0) }, persons: persons, paths: paths + extra, taken: taken, redrawn: redrawn ? (tags.width, tags.height) : nil)
         func uniq(_ a: [String]) -> [String] { Array(Set(a.map { leaf($0) ?? $0 })).sorted() }
         return (out, now, uniq(added), uniq(removed).filter { !names.contains($0) }, taken.notes)
     }
@@ -220,13 +255,15 @@ public enum XMPEditor {
     }
 
     /// Parses the result again and compares it with the original. Throws if anything outside FaceTag's own entries differs.
-    static func verify(_ a: Data, _ b: Data, managed was: Managed, now: Managed, names: [String], persons: [String]? = nil, paths: [String]? = nil, taken: Taken = Taken()) throws {
+    static func verify(_ a: Data, _ b: Data, managed was: Managed, now: Managed, names: [String], persons: [String]? = nil, paths: [String]? = nil, taken: Taken = Taken(), redrawn: (Int, Int)? = nil) throws {
         let bad = XMPConflict(description: "safety check failed: unrelated metadata would have changed")
         // What came from Capture One: exactly the wanted value, and every other part of the same property as before. Everything else: untouched.
         let but = Set(taken.parts.keys)
         guard try facts(a, but) == facts(b, but) else { throw bad }
         for t in taken.parts.values { guard try parts(try parse(b).1, t.uri, t.name) == t.want else { throw bad } }
-        let p = try shells(a), q = try shells(b)
+        let p = try shells(a, size: redrawn == nil), q = try shells(b, size: redrawn == nil)
+        // The stated size changes only when the user had the boxes replaced, and then to that of the photo.
+        if let redrawn { guard let r = try property(try parse(b).1, "Regions", rs), let s = child(r, "AppliedToDimensions", rs), field(s, "w", dim) == String(redrawn.0), field(s, "h", dim) == String(redrawn.1) else { throw bad } }
         for (k, v) in p where q[k] != v && !(q[k] == nil && was.made?.contains(k) == true) { throw bad }
         let x = try read(a), y = try read(b)
         func check(_ o: [String], _ n: [String], _ mine: [String], _ want: [String]) throws { guard o.filter({ !mine.contains($0) || want.contains($0) }) == n.filter({ o.contains($0) }), want.allSatisfy(n.contains), n.allSatisfy({ o.contains($0) || want.contains($0) }) else { throw bad } }
@@ -246,14 +283,14 @@ public enum XMPEditor {
         return out
     }
     /// Everything around the entries in FaceTag's four properties: attributes, list type, and whatever else other programs keep in there.
-    private static func shells(_ data: Data) throws -> [String: String] {
+    private static func shells(_ data: Data, size: Bool = true) throws -> [String: String] {
         let (_, d) = try parse(data); var o: [String: String] = [:]
         func at(_ e: XMLElement) -> String { (e.attributes ?? []).map { "\($0.uri ?? "")\($0.localName ?? "")=\($0.stringValue ?? "")" }.sorted().joined(separator: ";") }
         for (n, u) in [("subject", dc), ("hierarchicalSubject", lr), ("PersonInImage", ext)] { if let p = try property(d, n, u) { let b = try bag(p); o[n] = at(p) + "|" + (b.localName ?? "") + at(b) } }
         func around(_ e: XMLElement) -> String {
             at(e) + kids(e).map { k in
                 if k.localName == "Description", k.uri == rdf { return "{" + around(k) + "}" }
-                guard k.localName == "RegionList", k.uri == rs else { return canon(k) }
+                guard k.localName == "RegionList", k.uri == rs else { return !size && k.localName == "AppliedToDimensions" && k.uri == rs ? "" : canon(k) }
                 let list = at(k) + kids(k).map { ($0.localName == "Bag" ? "" : $0.localName ?? "") + at($0) }.joined(); return list.isEmpty ? "" : "[" + list + "]"
             }.joined()
         }

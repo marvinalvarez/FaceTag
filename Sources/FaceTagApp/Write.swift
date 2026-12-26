@@ -36,6 +36,9 @@ struct WriteView: View {
                 HSplitView {
                     VStack(spacing: 0) {
                         Picker("Show", selection: $show) { Text("To write (\(n))").tag(Show.write); Text("Left alone (\(c))").tag(Show.alone); Text("Done (\(items.count - n - c))").tag(Show.same) }.pickerStyle(.segmented).labelsHidden().help("Files that will be written, files FaceTag leaves alone, and files that are already right").padding(10)
+                        if let i = items.first(where: { $0.id == at }), i.boxes != nil {
+                            BoxChoices(item: i, others: items.filter { $0.id != i.id && $0.boxes != nil }, busy: working || m.writing != nil) { how, list in m.act { try m.lib.setBoxFix(how, list, root: r) } }
+                        }
                         if rows.isEmpty && working { ContentUnavailableView("Working out the changes…", systemImage: "eye") }
                         else if rows.isEmpty { ContentUnavailableView(show == .write ? "Nothing to write" : "None", systemImage: "checkmark.circle", description: Text(show == .write ? "Every confirmed name is already in its .xmp file, or nobody is named yet." : "")).frame(maxHeight: .infinity) }
                         else { ScrollViewReader { to in ScrollView { LazyVStack(spacing: 0) { ForEach(rows) { row($0) } } }.onChange(of: go) { if let go { to.scrollTo(go) } } } }
@@ -103,6 +106,31 @@ struct WriteView: View {
             items = i; fresh += 1; working = false; checked = ""; follow()
         }
     }
+}
+
+/// Asked where the face boxes in a file were stated for a picture of another shape, and there is a box to add.
+struct BoxChoices: View {
+    let item: SidecarWriter.Item, others: [SidecarWriter.Item], busy: Bool, choose: (BoxFix?, [SidecarWriter.Item]) -> Void
+    @State private var all = false
+    var body: some View {
+        if let q = item.boxes {
+            VStack(alignment: .leading, spacing: 8) {
+                Text((item.sidecar as NSString).lastPathComponent).font(.headline)
+                Text("The face boxes in this file were made for a picture of another shape. How should FaceTag add the name?").fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 6) {
+                    if q.canKeep { pick("Keep Them, Add Mine", .keep, q, "The boxes in the file stay, and yours is written the same way. A box without a name on the same face gets the name.") }
+                    pick("Replace Them", .replace, q, "The face boxes in the file are removed and yours are written instead")
+                    pick("Names Only", .names, q, "Write the names without a face box. The boxes in the file stay as they are.")
+                    if q.chosen != nil { Button("Leave the File") { send(nil) }.help("Do not decide yet: the file is not written") }
+                }.disabled(busy)
+                if !others.isEmpty { Toggle("Same for all \(others.count + 1) files like this", isOn: $all).help("The button you click applies to every file asking this. Keep applies only where the boxes can stay.") }
+            }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Theme.panel)
+        }
+    }
+    func pick(_ title: String, _ how: BoxFix, _ q: SidecarWriter.BoxQuestion, _ help: String) -> some View {
+        Button { send(how) } label: { if q.chosen == how { Label(title, systemImage: "checkmark") } else { Text(title) } }.help(help)
+    }
+    func send(_ how: BoxFix?) { choose(how, [item] + (all ? others.filter { how != .keep || $0.boxes?.canKeep == true } : [])) }
 }
 
 /// One sidecar: the photo with its names, what changes, and the exact text of the file.

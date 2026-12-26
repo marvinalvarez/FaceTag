@@ -41,7 +41,7 @@ struct PhotosView: View {
                 } }
             }
         }
-        .navigationTitle("Photos").searchable(text: $search, prompt: "File name or person")
+        .navigationTitle("Photos").searchable(text: $search, prompt: "File name or person").onAppear { Tips.search("Type a file name or a person to show only those photos") }
         .toolbar { if !people.isEmpty { Picker("Person", selection: $who) { Text("Everyone").tag(""); Divider(); ForEach(people, id: \.name) { Text("\($0.name) (\($0.photos))").tag($0.name) } }.pickerStyle(.menu).help("Show only photos in which this person is named") } }
         .onAppear { load(); keys = true; m.walk(.photos, me) { x, y in move(x + y * across) } }.onDisappear { m.walk(.photos, me, nil) }.onChange(of: picked, initial: true) { m.chosen = Array(picked) }.onChange(of: m.version) { load() }.onChange(of: search) { filter() }.onChange(of: show) { filter() }.onChange(of: who) { m.list = nil; if !who.isEmpty, !all.contains(where: { show.has($0) && has($0) }) { show = .all }; filter() }
     }
@@ -119,7 +119,7 @@ struct PhotoTile: View {
                 .clipShape(RoundedRectangle(cornerRadius: Theme.radius)).overlay(RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(on ? Theme.orange : .clear, lineWidth: 3))
             Text(photo.names.isEmpty ? (photo.file as NSString).lastPathComponent : photo.names.joined(separator: ", ")).font(.caption).foregroundStyle(photo.names.isEmpty ? Theme.dim : Theme.text).lineLimit(1).truncationMode(photo.names.isEmpty ? .middle : .tail)
         }
-        .contentShape(Rectangle()).accessibilityElement(children: .ignore).accessibilityLabel("\(photo.file), \(photo.names.joined(separator: ", "))").accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton).hint(tip)       // last, or the pointer gets nothing
+        .contentShape(Rectangle()).accessibilityElement(children: .ignore).accessibilityLabel("\(photo.file), \(photo.names.joined(separator: ", "))").accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton).help(tip)       // last, or the pointer gets nothing
         .task { if let i = m.small(photo.path) { img = i; return }; try? await Task.sleep(for: .milliseconds(60)); if Task.isCancelled { return }; img = await m.tile(photo.path); gone = img == nil }
         .task(id: m.changes) { try? await Task.sleep(for: .milliseconds(90)); if Task.isCancelled { return }; let i = await m.info(photo.path, photo.id); if !Task.isCancelled { info = i.lines; stars = i.stars } }
     }
@@ -200,7 +200,7 @@ struct PhotoView: View {
     func onward(_ f: FaceRow) { if let n = ((try? m.lib.faces(photo: photo.id)) ?? []).open(after: f) { at = n } else { at = nil; if inPage { step(1) } } }
     /// On to the next face here that still needs a name, if there is one.
     func next() { at = ((try? m.lib.faces(photo: photo.id)) ?? []).first { !$0.confirmed && !$0.ignored }?.id }
-    func load() { if first { first = false; next() }; m.attempt { faces = try m.lib.faces(photo: photo.id); if let a = at, !faces.contains(where: { $0.id == a }) { at = nil }; tags = try m.lib.photoTags(photo.id); held = try m.lib.photo(photo.id)?.held ?? false; old = held && m.outdated(photo.id)
+    func load() { if first { first = false; next(); if let s = m.startFace { m.startFace = nil; at = s } }; m.attempt { faces = try m.lib.faces(photo: photo.id); if let a = at, !faces.contains(where: { $0.id == a }) { at = nil }; tags = try m.lib.photoTags(photo.id); held = try m.lib.photo(photo.id)?.held ?? false; old = held && m.outdated(photo.id)
         let here = Library.complete(faces)
         hints = try faces.first(where: { $0.id == at && !$0.confirmed }).map(\.id).map { try Clusterer().candidates(m.lib.db, face: $0) }?.filter { !here.contains($0.0) }.prefix(3).compactMap { c in m.people.first { $0.id == c.0 }.map { (c.0, $0.name, c.1) } } ?? [] } }
 
@@ -220,7 +220,7 @@ struct PhotoView: View {
             return ZStack(alignment: .topLeading) {
                 Image(img, scale: 1, label: Text(photo.file)).resizable().frame(width: s.width, height: s.height)
                     .gesture(DragGesture(minimumDistance: 6).onChanged { drag = norm(rect($0.startLocation, $0.location)) }.onEnded { v in drag = nil; let b = norm(rect(v.startLocation, v.location)); if b.width > 0.005, b.height > 0.005 { at = nil; draft = b } })
-                    .onTapGesture { at = nil; draft = nil }.hint(([photo.file] + info + ["Drag a box around a face that was missed", "Press 1 to 5 for stars, 0 to clear."]).joined(separator: "\n"))
+                    .onTapGesture { at = nil; draft = nil }.help(([photo.file] + info + ["Drag a box around a face that was missed", "Press 1 to 5 for stars, 0 to clear."]).joined(separator: "\n"))
                 if let c, draft == nil, drag == nil, let f = faces.first(where: { $0.id == at }) { CloseUp(img: img, face: f.box, shown: c, keep: others + [c] + buttons, all: s) }
                 ForEach(faces) { f in
                     let r = view(f.box), on = f.id == at
@@ -258,7 +258,7 @@ struct KeywordRow: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
                     ForEach(words, id: \.self) { w in
-                        Menu(w) { Button("Change…") { text = w; changing = w }; Button("Remove") { set(w, "") } }.fixedSize().controlSize(.small).help("Change or remove the keyword \(w)")
+                        Menu(w) { Button("Change…") { text = w; changing = w }.help("Type another word for \(w)"); Button("Remove") { set(w, "") }.help("Take \(w) off this photo") }.fixedSize().controlSize(.small).help("Change or remove the keyword \(w)")
                     }
                     if words.isEmpty { Text("none").foregroundStyle(Theme.dim) }
                 }

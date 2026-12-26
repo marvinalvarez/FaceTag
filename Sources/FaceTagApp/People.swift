@@ -41,7 +41,7 @@ struct PeopleView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 } }
         .onChange(of: stops, initial: true) { m.walk(.people, me) { go(stops, $0, $1) } }.onDisappear { m.walk(.people, me, nil) }
         .onChange(of: cards, initial: true) { if m.path.isEmpty { m.cards = cards } }.onChange(of: m.path) { if m.path.isEmpty { m.cards = cards } }
-        .navigationTitle("People").searchable(text: $search, prompt: "Name")
+        .navigationTitle("People").searchable(text: $search, prompt: "Name").onAppear { Tips.search("Type a name to show only those people") }
         .toolbar { Picker("Sort", selection: $bySize) { Text("Most photos").tag(true); Text("Name").tag(false) }.pickerStyle(.menu).help("Order of the people you have named"); Button("Group Again", systemImage: "arrow.triangle.2.circlepath") { m.regroup() }.disabled(m.busy != nil).help("Group unnamed faces again and refresh suggestions") }
         .safeAreaInset(edge: .bottom) {
             if !chosen.isEmpty || !names.isEmpty { HStack {
@@ -96,28 +96,28 @@ struct PeopleView: View {
     func card(_ p: PersonRow, _ note: String) -> some View {
         let hint = "\(p.name), \(note)\nClick to see all faces. Double-click to see the photo large. Right-click to rename."
         return VStack(spacing: 4) {
-            Thumb(face: p.cover, size: 120 * thumbs).hint(hint)
+            Thumb(face: p.cover, size: 120 * thumbs).help(hint)
                 .contentShape(Rectangle()).onTapGesture(count: 2) { if let c = p.cover, m.show(Card(face: c, group: nil)) { m.big = true } }.onTapGesture { m.path.append(.person(p.id)) }
                 .accessibilityLabel(p.name).accessibilityAddTraits(.isButton)
                 .overlay(mark(p.key, p.cover, nil))
                 .overlay(alignment: .topTrailing) { tick(names.contains(p.id), "person") { names.formSymmetricDifference([p.id]) } }
-            VStack(spacing: 4) { Text(p.name).fontWeight(.medium).lineLimit(1); Text(note).font(.caption).foregroundStyle(Theme.dim) }.hint(hint)
+            VStack(spacing: 4) { Text(p.name).fontWeight(.medium).lineLimit(1); Text(note).font(.caption).foregroundStyle(Theme.dim) }
                 .contentShape(Rectangle()).onTapGesture(count: 2) { if let c = p.cover, m.show(Card(face: c, group: nil)) { m.big = true } }.onTapGesture { m.path.append(.person(p.id)) }
-                .accessibilityElement(children: .ignore).accessibilityLabel("\(p.name), \(note)").accessibilityAddTraits(.isButton)
+                .accessibilityElement(children: .ignore).accessibilityLabel("\(p.name), \(note)").accessibilityAddTraits(.isButton).help(hint)       // last, or the pointer gets nothing
         }.peeks(p.cover, m)
             .contextMenu { Button("Rename…") { m.closePeek(); renaming = p }.help("Change the name of this person on all faces"); Button("Delete Name…") { m.closePeek(); deleting = p }.help("Take this name off every photo and out of the list"); Button("Show Faces") { m.path.append(.person(p.id)) }.help("See all faces of this person") }
     }
     func card(_ g: GroupRow) -> some View {
         let who = "\(g.suggestedName.map { "Maybe \($0)" } ?? "Unnamed"), \(g.faces == 1 ? "1 face" : "\(g.faces) faces")"
         return VStack(spacing: 4) {
-            Thumb(face: g.cover, size: 120 * thumbs).hint("\(who)\nClick to check the faces and name them. Double-click to see the photo large.")
+            Thumb(face: g.cover, size: 120 * thumbs).help("\(who)\nClick to check the faces and name them. Double-click to see the photo large.")
                 .contentShape(Rectangle()).onTapGesture(count: 2) { if m.show(Card(face: g.cover, group: g.id)) { m.big = true } }.onTapGesture { m.path.append(.group(g.id)) }
                 .accessibilityLabel(who).accessibilityAddTraits(.isButton)
                 .overlay(mark(g.key, g.cover, g.id))
                 .overlay(alignment: .topTrailing) { tick(chosen.contains(g.id), "group") { chosen.formSymmetricDifference([g.id]) } }
                 .peeks(g.cover, group: g.id, m)
-            if let n = g.suggestedName { Text("\(n)?").fontWeight(.medium).foregroundStyle(Theme.orange).lineLimit(1) }
-            Text(g.photos == 1 ? "1 photo" : "\(g.photos) photos").font(.caption).foregroundStyle(Theme.dim)
+            if let n = g.suggestedName { Text("\(n)?").fontWeight(.medium).foregroundStyle(Theme.orange).lineLimit(1).help("This may be \(n). Open the group to check.") }
+            Text(g.photos == 1 ? "1 photo" : "\(g.photos) photos").font(.caption).foregroundStyle(Theme.dim).help(who)
         }
         .contextMenu { Button(g.faces == 1 ? "Ignore Face" : "Ignore \(g.faces) Faces") { m.act { try m.lib.ignore(try m.lib.faces(group: g.id).map(\.id)) } }.help("Stop offering this for naming. Find it again in Photos, Ignored.") }
     }
@@ -214,7 +214,7 @@ struct FaceGrid: View {
                 .overlay { RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(on ? Theme.orange : .clear, lineWidth: 3) }
                 .overlay(alignment: .bottomLeading) { if !note.isEmpty { Text(note).font(.caption2).padding(.horizontal, 5).padding(.vertical, 2).background(score ? Theme.panel.opacity(0.85) : Theme.warn, in: RoundedRectangle(cornerRadius: Theme.radius)).foregroundStyle(score ? Theme.text : .black).padding(5) } }
         }
-        .buttonStyle(.plain).peeks(f.id, m).accessibilityLabel(on ? "Selected face" : "Face not selected").hint(f.tip(nil, "Click to \(on ? "deselect" : "select"). Shift-click selects a range. Double-click to see the photo large.") + (score ? "\nThe number shows similarity, not certainty." : note == "Same photo" ? "\nSame photo: another face here is in the same photo, so they are probably not one person, unless it is a collage." : note == "Check" ? "\nCheck: this face fits the others less well." : ""))
+        .buttonStyle(.plain).peeks(f.id, m).accessibilityLabel(on ? "Selected face" : "Face not selected").help(f.tip(nil, "Click to \(on ? "deselect" : "select"). Shift-click selects a range. Double-click to see the photo large.") + (score ? "\nThe number shows similarity, not certainty." : note == "Same photo" ? "\nSame photo: another face here is in the same photo, so they are probably not one person, unless it is a collage." : note == "Check" ? "\nCheck: this face fits the others less well." : ""))
         .contextMenu { Button("Show Whole Photo") { m.attempt { m.photo = try m.lib.photo(f.photo) } }.help("Open the photo this face is in"); if !f.confirmed { Button(f.ignored ? "Restore Face" : "Ignore Face") { m.act { try m.lib.ignore([f.id], !f.ignored) } }.help(f.ignored ? "Offer this face for naming again" : "Stop offering this face for naming") }; Button("Delete Tag", role: .destructive) { m.act { try m.lib.delete([f.id]) } }.help(DeleteChip.help); if f.confirmed { Button("Do Not Use for Matching") { m.act { try m.lib.useAsExample([f.id], false) } }.help("Do not compare new faces with this one, for example because it is blurred"); Button("Use for Matching") { m.act { try m.lib.useAsExample([f.id], true) } }.help("Compare new faces with this one") } }
     }
 }

@@ -193,6 +193,11 @@ public final class Database: @unchecked Sendable {
             try run("INSERT OR IGNORE INTO gone SELECT name FROM unsaved WHERE added=0 AND name NOT IN (SELECT name FROM person)")
             try run("PRAGMA user_version=13")
         } }
+        if try int("PRAGMA user_version") < 14 { try transaction {
+            // What to do with face boxes in a file that were stated for another shape, see Boxes.swift.
+            try run("CREATE TABLE IF NOT EXISTS box_fix(photo_id INTEGER PRIMARY KEY REFERENCES photo(id) ON DELETE CASCADE, how TEXT NOT NULL)")
+            try run("PRAGMA user_version=14")
+        } }
     }
 }
 

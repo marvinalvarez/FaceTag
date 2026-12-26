@@ -1,4 +1,19 @@
 # Changelog
+## 0.28.0 - 26 Dec 2026
+- Click a folder in the sidebar to see every photo in it, with the face boxes and names drawn on them. Filter by With faces, To name, Named or
+  No faces, search, and click a photo or a box to open it. Each folder has a progress bar.
+- When a scan or a write finishes, a notification appears at the top right instead of a report window. Click it to read the report.
+- Scanning a folder again now removes photos whose files are gone, with their faces and tags, as Synchronize does in LightCraft.
+  A file moved inside the folder keeps its names.
+- Faces from photos that were moved or deleted are no longer shown in groups, suggestions or Ignored, or counted for a person.
+## 0.27.0 - 26 Dec 2026
+- Review XMPs: a file whose face boxes were made for a picture of another shape now asks how to add the name. Keep Them, Add Mine (for the way
+  Lightroom marks portrait photos), Replace Them, or Names Only. It can be done for all such files at once, and changed until you write.
+## 0.26.2 - 26 Dec 2026
+- Tooltips on the buttons and boxes of questions, the search box, keyword menus and the other places that had none.
+- The Hover switch no longer hides tooltips. It still turns off the large preview and choosing a face by pointing.
+## 0.26.1 - 26 Dec 2026
+- A Back button at the top left of a photo filling the window returns to the page you came from.
 ## 0.26.0 - 26 Dec 2026
 - A Size slider at the bottom of the sidebar makes the face and photo thumbnails larger or smaller, on every page.
 ## 0.25.0 - 26 Dec 2026

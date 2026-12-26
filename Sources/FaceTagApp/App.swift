@@ -3,12 +3,12 @@ import SwiftUI
 
 @main struct FaceTagApp: App {
     @State private var m: Model
-    init() { Theme.start(); _m = State(initialValue: Model()) }
+    init() { Theme.start(); Tips.start(); _m = State(initialValue: Model()) }
     var body: some Scene {
         Window("FaceTag", id: "main") { ContentView().environment(m).frame(minWidth: 900, minHeight: 560).foregroundStyle(Theme.text).tint(Theme.orange).preferredColorScheme(.dark) }
             .defaultSize(width: 1180, height: 760)
             .commands {
-                CommandGroup(replacing: .undoRedo) { Button(m.version >= 0 ? m.lib.undoTitle.map { "Undo \($0)" } ?? "Undo" : "") { if m.lib.undoTitle != nil { m.act { try m.lib.undo() } } }.keyboardShortcut("z") }        // never disabled: the menu is only brought up to date when it opens, and until then the key would do nothing
+                CommandGroup(replacing: .undoRedo) { Button(m.version >= 0 ? m.lib.undoTitle.map { "Undo \($0)" } ?? "Undo" : "") { if m.lib.undoTitle != nil { m.act { try m.lib.undo() } } }.keyboardShortcut("z").help("Undo the last change") }        // never disabled: the menu is only brought up to date when it opens, and until then the key would do nothing
                 CommandGroup(replacing: .newItem) { Button("Scan Folder…") { m.addFolder() }.keyboardShortcut("o").disabled(m.busy != nil).help("Choose a folder and find the faces in its photos"); Button("Show Manual Tag Log") { m.showManualLog() }.help("Open the log of faces you drew or resized by hand") }
                 CommandMenu("Go") {
                     Button("People") { m.page = .people }.keyboardShortcut("1").help("Unnamed groups and the people you have named"); Button("Photos") { m.page = .photos }.keyboardShortcut("2").help("All photos, suggestions and ignored faces")
@@ -38,9 +38,11 @@ struct ContentView: View {
                             Spacer(minLength: 0)
                             Menu { actions(r) } label: { Image(systemName: "ellipsis.circle").foregroundStyle(Theme.dim) }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Theme.dim).accessibilityLabel("Actions for \(r.name)").help("Scan again, find missed faces, show in Finder remove all tags or remove this folder")
                         }
+                        ProgressView(value: Double(min(r.done, r.photos)), total: Double(max(r.photos, 1))).controlSize(.small).accessibilityLabel("\(r.done) of \(r.photos) photos done")
                         if m.warn(r) > 0 { HStack(spacing: 10) { MovedButtons(roots: [r]) }.buttonStyle(.link).font(.caption).lineLimit(1) } }
                         .contentShape(Rectangle())
-                        .help(m.scanning == r.path ? "" : "\(r.path)\nRight-click for actions")
+                        .tag(Page.folder(r.id))
+                        .help(m.scanning == r.path ? "" : "\(r.path)\n\(r.done) of \(r.photos) photos done\nClick to see every photo with what was found. Right-click for actions.")
                         .contextMenu { actions(r) }
                         .onHover { m.hover = $0 && m.scanning == r.path }
                     }
@@ -50,10 +52,10 @@ struct ContentView: View {
             .scrollContentBackground(.hidden).background(Theme.back).navigationSplitViewColumnWidth(min: 200, ideal: 220)
             .safeAreaInset(edge: .bottom, spacing: 0) { VStack(alignment: .leading, spacing: 0) {
                 if m.writing != nil { WriteJobView().padding(10) }
-                if m.busy != nil { JobView().padding(10).contentShape(Rectangle()).onHover { m.hover = $0 } }
-                HStack(spacing: 8) { Text("Size"); Slider(value: $thumbs, in: 0.8...2).accessibilityLabel("Thumbnail size") }.controlSize(.small).padding(.horizontal, 14).padding(.top, 8).help("How large the thumbnails are")
+                if m.busy != nil { JobView().padding(10).contentShape(Rectangle()).onHover { m.hover = $0 }.onTapGesture { if let r = m.roots.first(where: { $0.path == m.scanning }) { m.page = .folder(r.id) } } }
+                HStack(spacing: 8) { Text("Size"); Slider(value: $thumbs, in: 0.8...2).accessibilityLabel("Thumbnail size").help("How large the thumbnails are") }.controlSize(.small).padding(.horizontal, 14).padding(.top, 8).help("How large the thumbnails are")
                 Toggle("Hover", isOn: $hover).toggleStyle(.switch).controlSize(.small).padding(.horizontal, 14).padding(.top, 8)
-                    .help("Off: resting the pointer on a face or photo does nothing. Click instead.")
+                    .help("Off: resting the pointer on a face or photo shows no large preview and chooses no face. Tooltips stay.")
                     .onChange(of: hover) { if !hover { m.closePeek() } }
                 Text("FaceTag \(Model.version)").font(.caption).foregroundStyle(Theme.dim).textSelection(.enabled).padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
                     .help("The version you are using (build \(Model.build))")
@@ -65,6 +67,7 @@ struct ContentView: View {
             case .photos: PhotosView()
             case .write: WriteView()
             case .reports: ReportsView()
+            case .folder(let id): if let r = m.roots.first(where: { $0.id == id }) { FolderView(root: r).id(id) } else { ContentUnavailableView("That folder is not in the list", systemImage: "folder") }
             } }.frame(maxWidth: .infinity, maxHeight: .infinity) }.scrollContentBackground(.hidden).background(Theme.back).toolbarBackground(Theme.back, for: .windowToolbar)
         }
         .overlay(alignment: .bottomLeading) { if m.hover, m.busy != nil, !m.progress.log.isEmpty { LogView(lines: m.progress.log).padding(.leading, side + 8).padding(.bottom, 10) } }
@@ -73,6 +76,7 @@ struct ContentView: View {
             Button("Start Blank") { m.startBlank() }
         } message: { Text("\(m.left > 0 ? "\(m.left) photos are still to be scanned. " : "")Starting blank removes earlier folders from the list. \(m.promise) FaceTag still recognises the people you named. Faces you have decided nothing about are dropped until you scan again.") }
         .overlay { if let p = m.peek, m.photo == nil, m.shown == nil { PeekView(peek: p).id(p.id) } }
+        .overlay(alignment: .topTrailing) { NoticeStack() }
         .confirmationDialog("Remove “\(m.removing?.name ?? "")” from FaceTag?", isPresented: Binding(get: { m.removing != nil }, set: { if !$0 { m.removing = nil } }), presenting: m.removing) { r in
             Button("Remove Folder", role: .destructive) { m.remove(r) }
         } message: { _ in Text("\(m.promise) FaceTag keeps everything you decided, so it still recognises the people you named, and drops the other faces. To undo a write in this folder later, scan it again first.") }
@@ -158,14 +162,7 @@ private struct Peeks: ViewModifier {
             .onDisappear { if let face { m.unhover(face); m.placed(face, nil) } }
     }
 }
-/// A tooltip on a face or photo, which the Hover switch turns off with the previews.
-private struct Hint: ViewModifier {
-    @AppStorage("hover") private var hover = true
-    let text: String
-    func body(content: Content) -> some View { content.help(hover ? text : "") }
-}
 extension View {
-    func hint(_ text: String) -> some View { modifier(Hint(text: text)) }
     /// Shows the whole photo, large, while the pointer rests on this face. People can be named there.
     func peeks(_ face: Int64?, group: Int64? = nil, _ m: Model) -> some View { modifier(Peeks(face: face, group: group, m: m)) }
 }
@@ -201,9 +198,10 @@ struct PeekView: View {
         GeometryReader { g in
             if m.big {
                 let img = sharp ?? peek.img, full = img.map { CGSize(width: $0.width, height: $0.height) } ?? CGSize(width: 1, height: 1)
-                let room = CGSize(width: max(200, g.size.width - 32), height: max(160, g.size.height - 140))
+                let room = CGSize(width: max(200, g.size.width - 32), height: max(160, g.size.height - 170))
                 let k = img == nil ? 260 : min(room.width / full.width, room.height / full.height), s = CGSize(width: full.width * k, height: full.height * k)
                 VStack(spacing: 8) {
+                    HStack { Button { m.closePeek() } label: { Label("Back", systemImage: "chevron.left") }.help("Back to the page you came from (Esc)"); Spacer() }.background(Theme.back).zIndex(1)
                     Group { if let i = img { zoomed(i, s, room) } else { Thumb(face: at, size: min(s.width, 260)) } }.frame(width: room.width, height: room.height)
                     VStack(spacing: 8) { naming; infoRow; fileRow }.background(Theme.back).zIndex(1)          // over the zoomed photo, also for clicks
                 }.padding(16).frame(width: g.size.width, height: g.size.height).background(Theme.back.ignoresSafeArea())

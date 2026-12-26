@@ -12,7 +12,7 @@ struct NameBox: View {
     var fill: String?            // what Tab puts in if there is nothing to complete; then Tab never leaves the box
     var body: some View {
         let rest = Self.rest(text, names)
-        NameInput(hint: hint, text: $text, rest: rest, names: names, focus: focus, submit: submit, cancel: cancel, arrows: arrows, fill: fill)
+        NameInput(hint: hint, tip: tip, text: $text, rest: rest, names: names, focus: focus, submit: submit, cancel: cancel, arrows: arrows, fill: fill)
             .overlay(alignment: .leading) {
                 if !rest.isEmpty, text.count < 18 { HStack(spacing: 0) { Text(text).opacity(0); Text(rest).foregroundStyle(.tertiary) }.font(.system(size: NSFont.systemFontSize)).lineLimit(1).fixedSize().padding(.leading, 7).frame(maxWidth: .infinity, alignment: .leading).clipped().allowsHitTesting(false).accessibilityHidden(true) }
             }
@@ -33,7 +33,7 @@ struct NameBox: View {
 }
 
 private struct NameInput: NSViewRepresentable {
-    let hint: String; @Binding var text: String; let rest: String; let names: [String]; let focus: Int
+    let hint, tip: String; @Binding var text: String; let rest: String; let names: [String]; let focus: Int
     let submit: () -> Void; let cancel: (() -> Void)?; let arrows: ((Int, Int) -> Void)?; let fill: String?
 
     final class Field: NSTextField {
@@ -77,7 +77,7 @@ private struct NameInput: NSViewRepresentable {
         f.delegate = context.coordinator; f.setContentHuggingPriority(.defaultLow, for: .horizontal); return f
     }
     func updateNSView(_ f: Field, context: Context) {
-        let c = context.coordinator; c.box = self; f.placeholderString = hint
+        let c = context.coordinator; c.box = self; f.placeholderString = hint; f.toolTip = tip
         if text != c.last { c.last = text; f.stringValue = text }          // changed by the app, not by typing
         if focus != c.focus { c.focus = focus; if focus != 0 { f.grab() } }
     }

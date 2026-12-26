@@ -27,7 +27,13 @@ public final class SidecarWriter {
         var group: [String] = []
         /// The sidecar was saved after the Capture One session last saved this photo.
         var sidecarNewer = false
-        var words: [String] = [], paths: [String] = [], edits: [String: String] = [:] }          // keywords, see Keywords.swift
+        var words: [String] = [], paths: [String] = [], edits: [String: String] = [:]           // keywords, see Keywords.swift
+        /// Set when the face boxes in the file were stated for a picture of another shape, and there is a box to add.
+        public var boxes: BoxQuestion? }
+    public struct BoxQuestion: Equatable, Sendable {
+        public let canKeep: Bool        // the boxes in the file can stay, with the new one written their way
+        public let chosen: BoxFix?
+    }
     /// A photo as it was when it was scanned.
     struct Seen: Sendable { let file: String, size: Int64, time: Double, mark: String? }
 
@@ -140,6 +146,8 @@ public final class SidecarWriter {
             all.append(p); share[(p.rel as NSString).deletingPathExtension.lowercased(), default: []].append(p)
             seen[p.id] = Seen(file: p.rel, size: r[5].i, time: r[6].d, mark: r[7].isNull ? nil : r[7].s)
         }
+        var fixes: [Int64: BoxFix] = [:]
+        for r in try db.run("SELECT b.photo_id,b.how FROM box_fix b JOIN photo p ON p.id=b.photo_id WHERE p.root_id=?", [.int(root.id)]) { fixes[r[0].i] = BoxFix(rawValue: r[1].s) }
         var out: [Item] = []; var n = 0
         for p in all {
             n += 1; if n % 50 == 0 { progress(n, all.count) }
@@ -166,7 +174,8 @@ public final class SidecarWriter {
             var regions: [NamedRegion] = []
             for b in shown where add.contains(b.0) { let r = NamedRegion(name: XMPEditor.nfc(b.0), upright: b.1, orientation: p.orientation); if !regions.contains(where: { $0.same(r) }) { regions.append(r) } }
             let files = group.map(\.rel), sources = ([p] + donors).compactMap { seen[$0.id] }
-            var it = Item(sidecar: side, photos: [p.rel], names: names, status: .unchanged, tags: PeopleTags(names: names, regions: regions, width: p.width, height: p.height, pets: pets.intersection(names), orientation: p.orientation), managed: Managed(), root: root.id, seen: sources, group: files)
+            var said = PeopleTags(names: names, regions: regions, width: p.width, height: p.height, pets: pets.intersection(names), orientation: p.orientation); said.fix = fixes[p.id]
+            var it = Item(sidecar: side, photos: [p.rel], names: names, status: .unchanged, tags: said, managed: Managed(), root: root.id, seen: sources, group: files)
             do {
                 if let unclear { throw unclear }
                 do { try ready(it.seen) } catch let e as XMPConflict { throw XMPConflict(description: e.description + (still(side, names + remove) ? ". Until then \(Self.warning)" : "")) }
@@ -197,7 +206,21 @@ public final class SidecarWriter {
                     // The keyword list stays, even emptied, when the user changed keywords: it says that the .xmp has its own.
                     was.made = [("subject", was.subject.isEmpty || edit.contains { $0.key != $0.value }), ("hierarchicalSubject", was.hierarchy.isEmpty), ("PersonInImage", was.person.isEmpty), ("Regions", was.regions.isEmpty)].filter { !$0.1 }.map(\.0)
                 }
+                // Boxes made for another shape, and one to add: the user says what to do with those there.
+                var question: BoxQuestion?
+                if let start, !regions.isEmpty {
+                    let there = try XMPEditor.read(start).regions, left = there.filter { r in !was.regions.contains { $0.same(r) } }
+                    let new = regions.filter { r in !left.contains { $0.same(r) || $0.name == r.name && overlap($0.rect, r.rect) >= 0.5 } }
+                    if !new.isEmpty, let shape = try XMPEditor.otherShape(start, width: p.width, height: p.height, orientation: p.orientation) {
+                        question = BoxQuestion(canKeep: shape.mark != nil, chosen: fixes[p.id])
+                        if fixes[p.id] == .replace { was.regions = there }
+                        if fixes[p.id] == .names { was.regions.removeAll { $0.name.isEmpty } }          // those without a name stay, face named or not
+                        // A box without a name on the same face gets the name, instead of a second box.
+                        if fixes[p.id] == .keep, shape.mark != nil { was.regions += there.filter { r in r.name.isEmpty && new.contains { overlap($0.rect, r.rect) >= 0.5 } } }
+                    }
+                }
                 it = Item(sidecar: side, photos: it.photos, names: names, status: .unchanged, hash: it.hash, tags: it.tags, managed: was, root: root.id, seen: it.seen, group: files)
+                it.boxes = question
                 it.info = info; it.people = people.union(leaving).union(edit.filter { $0.key != $0.value }.keys); it.stars = stars; it.words = words; it.paths = paths; it.edits = edit
                 let at = try guarded(side); it.sidecarNewer = old != nil && CaptureOne.older(than: at, root.path + "/" + p.rel)
                 let m = try XMPEditor.merge(start, managed: was, tags: it.tags, session: Self.session(it, old), people: it.people, words: it.words, paths: it.paths); it.session = m.session
@@ -205,6 +228,10 @@ public final class SidecarWriter {
                 it.status = m.data == nil ? .unchanged : old == nil ? .create : .update; it.added = m.added; it.removed = m.removed
                 if !m.session.isEmpty { it.note = [it.rated, it.session.isEmpty ? "" : "From Capture One: " + it.session.joined(separator: ", ")].filter { !$0.isEmpty }.joined(separator: ". ") }
                 else if it.status == .update && m.added.isEmpty && m.removed.isEmpty { it.note = "face boxes only" }
+                if let q = question?.chosen, it.status == .update || it.status == .create {
+                    let said = q == .keep ? "Keeps the boxes in the file" : q == .replace ? "Replaces the boxes in the file" : "Names only, no face box"
+                    it.note = [it.note, said].filter { !$0.isEmpty }.joined(separator: ". ")
+                }
                 let elsewhere = m.removed.filter((deleted[p.id] ?? []).contains); if !elsewhere.isEmpty { it.note = [it.note, "Deleted in another app: " + elsewhere.joined(separator: ", ")].filter { !$0.isEmpty }.joined(separator: ". ") }
             } catch { it.status = .conflict; it.note = "\(error)" }
             if names.isEmpty && it.status == .unchanged { continue }        // nobody named and nothing to change
