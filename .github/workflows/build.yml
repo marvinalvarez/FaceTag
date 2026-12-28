@@ -1,0 +1,33 @@
+# Builds FaceTag.app on a GitHub Mac, so that no Mac of your own has to compile it.
+# The cat model is not public, so this app finds cats but does not recognise them.
+name: Build
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Get the face model
+        run: |
+          S="$HOME/Library/Application Support/FaceTag"
+          mkdir -p "$S"
+          curl -fsSL --retry 3 -o model.tar.gz https://huggingface.co/RuiSumida/AuraFace-v1-CoreML/resolve/main/FaceEmbedding.mlpackage.tar.gz
+          echo "f0522fa717caa2ee4659465aa49ee184d00cd369839fb353173de43141b37eff  model.tar.gz" | shasum -a 256 -c -
+          tar -xzf model.tar.gz -C "$S"
+          test -d "$S/FaceEmbedding.mlpackage"
+      - name: Test
+        run: swift test
+      - name: Build the app
+        run: |
+          ./build.sh "$PWD/out"
+          ditto -c -k --keepParent out/FaceTag.app FaceTag.zip
+      - uses: actions/upload-artifact@v5
+        with:
+          name: FaceTag-app
+          path: FaceTag.zip
+          if-no-files-found: error
