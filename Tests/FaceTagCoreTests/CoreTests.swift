@@ -160,7 +160,10 @@ func tags(_ n: [String], _ r: [NamedRegion] = []) -> PeopleTags { PeopleTags(nam
 
 @Suite struct PeopleTests {
     func vec(_ seed: Int, _ noise: Float = 0) -> [Float] {
-        var g = SystemRandomNumberGenerator(); var v = (0..<512).map { Float(sin(Double(($0 + 1) * (seed * 7919 + 13)))) + (noise > 0 ? Float.random(in: -noise...noise, using: &g) : 0) }
+        var g = SystemRandomNumberGenerator(); var v: [Float] = (0..<512).map { (i: Int) -> Float in
+            let base = Float(sin(Double((i + 1) * (seed * 7919 + 13))))
+            return noise > 0 ? base + Float.random(in: -noise...noise, using: &g) : base
+        }
         let n = v.reduce(0) { $0 + $1 * $1 }.squareRoot(); v = v.map { $0 / n }; return v
     }
     @Test func groupsNamesAndRemembers() throws {
