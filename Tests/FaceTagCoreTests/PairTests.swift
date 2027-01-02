@@ -39,6 +39,19 @@ import Testing
         try t.lib.name([b], "Eva"); #expect(try t.lib.face(a)?.name == "Eva"); try t.lib.undo(); #expect(try t.lib.face(a)?.name == "Ana" && t.lib.face(b)?.name == "Ana")
         try t.lib.undo(); #expect(try t.lib.face(a)?.name == nil && t.lib.face(b)?.name == nil)
     }
+    /// Reading one photo looks only at the names of that photo and its pair, from either side.
+    @Test func readingOnePhotoKeepsItsOwnPair() throws {
+        for read in ["a.jpg", "a.nef"] {
+            let t = try Rig(files: ["a.nef", "a.jpg", "b.jpg"]); try t.lib.name([try t.face("a.nef")], "Ana")
+            let jpg = try t.photo("a.jpg"), root = try t.root.id
+            // As if the copy had not been read yet: without the name, and nothing noted about it.
+            try t.db.run("DELETE FROM photo_person WHERE photo_id=?", [.int(jpg)]); try t.db.run("DELETE FROM unsaved WHERE photo_id=?", [.int(jpg)])
+            _ = try Scanner(db: t.db).readSidecars(root: root, only: [try t.photo("b.jpg")])
+            #expect(try t.lib.photoTags(jpg).isEmpty, "another photo")
+            _ = try Scanner(db: t.db).readSidecars(root: root, only: [try t.photo(read)])
+            #expect(try t.lib.photoTags(jpg).map(\.1) == ["Ana"], "\(read)")
+        }
+    }
     @Test func aCroppedCopyGetsTheNamesWithoutBoxes() throws {
         let t = try pair(); try t.db.run("UPDATE photo SET width=4000 WHERE rel_path='a.jpg'"); try t.lib.name([try t.face("a.nef")], "Ana"); _ = try t.write()
         #expect(try xmp(t, "a.jpg.xmp").subject == ["Ana"]); #expect(try xmp(t, "a.jpg.xmp").regions.isEmpty); #expect(try xmp(t, "a.xmp").regions.count == 1)
@@ -98,6 +111,41 @@ import Testing
         for (o, marked) in [(1, false), (3, true), (6, false), (8, false)] {
             let t = try Rig(); try t.db.run("UPDATE photo SET orientation=?", [.int(Int64(o))]); try t.lib.name([try t.face("a.nef")], "Ana"); _ = try t.write()
             #expect(String(decoding: try t.read("a.xmp"), as: UTF8.self).contains("<mwg-rs:Rotation>3.14159</mwg-rs:Rotation>") == marked, "\(o)")
+        }
+    }
+    private let mark = "<mwg-rs:Rotation>3.14159</mwg-rs:Rotation>"
+    /// An upside-down photo with Ana and Ben, and the .xmp file as FaceTag 0.14.2 and older wrote it: no mark on the boxes.
+    private func unmarked(drawnByHand: [String]) throws -> (Rig, Data) {
+        let t = try Rig(); try t.db.run("UPDATE photo SET orientation=3")
+        for (name, x) in [("Ana", 0.2), ("Ben", 0.7)] {
+            let id = try t.face("a.nef", x); try t.lib.name([id], name)
+            if drawnByHand.contains(name) { try t.db.run("UPDATE face SET manual=1 WHERE id=?", [.int(id)]) }
+        }
+        _ = try t.write()
+        let old = Data(String(decoding: try t.read("a.xmp"), as: UTF8.self).replacingOccurrences(of: mark, with: "").utf8)
+        try put(t, "a.xmp", old)
+        return (t, old)
+    }
+    @Test(arguments: [[], ["Ben"]]) func olderBoxesOfAnUpsideDownPhotoGetTheMark(_ drawnByHand: [String]) throws {
+        let (t, old) = try unmarked(drawnByHand: drawnByHand), p = try t.writer().plan()
+        #expect(p.map(\.status) == [.update]); #expect(p[0].note == "face boxes only")
+        _ = try t.write(); let now = String(decoding: try t.read("a.xmp"), as: UTF8.self)
+        #expect(now.components(separatedBy: mark).count == 3)
+        #expect(try XMPEditor.read(Data(now.utf8)).regions == XMPEditor.read(old).regions)
+        #expect(try t.writer().plan().allSatisfy { $0.status == .unchanged })
+    }
+    @Test func boxesNoDetectedFaceVouchesForStayAsTheyAre() throws {
+        let (t, old) = try unmarked(drawnByHand: ["Ana", "Ben"])
+        #expect(try t.writer().plan().allSatisfy { $0.status == .unchanged }); _ = try t.write(); #expect(try t.read("a.xmp") == old)
+    }
+    @Test func theMarkGoesWhereTheBoxKeepsItsFields() throws {
+        let face = NamedRegion(name: "Carol", x: 0.8, y: 0.2, w: 0.1, h: 0.1)
+        var tags = PeopleTags(names: ["Carol"], regions: [face], width: 6000, height: 4000, orientation: 3); tags.found = [face]
+        let nested = inside.replacingOccurrences(of: "<rdf:li rdf:parseType=\"Resource\">", with: "<rdf:li><rdf:Description>").replacingOccurrences(of: "</rdf:li></rdf:Bag></mwg-rs:RegionList>", with: "</rdf:Description></rdf:li></rdf:Bag></mwg-rs:RegionList>")
+        for body in [inside, nested] {
+            let new = try #require(try XMPEditor.merge(Data(body.utf8), managed: Managed(), tags: tags).data), s = String(decoding: new, as: UTF8.self)
+            #expect(s.components(separatedBy: mark).count == 2, "\(s)"); #expect(try XMPEditor.read(new).regions == [face])
+            #expect(try XMPEditor.merge(new, managed: Managed(), tags: tags).data == nil)
         }
     }
 }

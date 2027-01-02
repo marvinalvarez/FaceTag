@@ -31,12 +31,13 @@ public struct Clusterer {
         var first: [Int64: Int] = [:]
         for i in 0..<n { if let f = items[i].fixed { if let j = first[f] { union(find(j), find(i)) } else { first[f] = i } } }
 
-        // Exact nearest neighbours, a block of rows at a time.
-        let block = 1024, keep = 40, blocks = (n + block - 1) / block
+        // Exact nearest neighbours, a block of rows at a time. Each block holds its rows against every face, one block per processor,
+        // so a large library takes fewer rows at a time: about 50 MB a block.
+        let block = max(16, min(1024, (12 << 20) / max(n, 1))), keep = 40, blocks = (n + block - 1) / block
         var edges: [(Float, Int32, Int32)] = []; let lock = NSLock()
         var turned = [Float](repeating: 0, count: n * d); vDSP_mtrans(v, 1, &turned, 1, vDSP_Length(d), vDSP_Length(n))
         v.withUnsafeBufferPointer { vp in turned.withUnsafeBufferPointer { tp in
-            DispatchQueue.concurrentPerform(iterations: blocks) { b in
+            Spread.run(blocks) { b in
                 let lo = b * block, rows = min(block, n - lo)
                 var sim = [Float](repeating: 0, count: rows * n)
                 vDSP_mmul(vp.baseAddress! + lo * d, 1, tp.baseAddress!, 1, &sim, 1, vDSP_Length(rows), vDSP_Length(n), vDSP_Length(d))
@@ -136,7 +137,7 @@ public struct Clusterer {
         if !ex.isEmpty {
             hint.withUnsafeMutableBufferPointer { h in
                 nonisolated(unsafe) let h = h
-                DispatchQueue.concurrentPerform(iterations: ids.count) { i in
+                Spread.run(ids.count) { i in
                     let r = rank(Array(v[i * Self.dim..<(i + 1) * Self.dim]), ex).filter { !(no[ids[i]]?.contains($0.0) ?? false) }
                     h[i] = pick(r, either: either, count: count)
                 }
@@ -148,10 +149,16 @@ public struct Clusterer {
     /// Refreshes only the suggestions, for example after naming someone. Groups stay as they are.
     public func refreshSuggestions(_ db: Database) throws { try refresh(db); try Self.cats.refresh(db) }
     private func refresh(_ db: Database) throws {
-        let rows = try db.run("SELECT id,embedding FROM face WHERE confirmed=0 AND ignored=0 AND model=? AND length(embedding)=1024", [.text(model)])
+        let rows = try db.run("SELECT id,embedding,suggested_id,score FROM face WHERE confirmed=0 AND ignored=0 AND model=? AND length(embedding)=1024", [.text(model)])
         var v = [Float](); v.reserveCapacity(rows.count * Self.dim); for r in rows { v += Self.floats(r[1].b) }
         let h = try hints(db, rows.map { $0[0].i }, v)
-        try db.transaction { for (i, r) in rows.enumerated() { try db.run("UPDATE face SET suggested_id=(SELECT id FROM person WHERE id=?),score=? WHERE id=? AND confirmed=0", [.opt(h[i]?.0), h[i].map { .real(Double($0.1)) } ?? .null, r[0]]) } }
+        try db.transaction { for (i, r) in rows.enumerated() where !Self.same(h[i], r[2], r[3]) { try db.run("UPDATE face SET suggested_id=(SELECT id FROM person WHERE id=?),score=? WHERE id=? AND confirmed=0", [.opt(h[i]?.0), h[i].map { .real(Double($0.1)) } ?? .null, r[0]]) } }
+    }
+
+    /// Whether a face's row already says this, so it need not be written again. Most rows do, each time.
+    private static func same(_ hint: (Int64, Float)?, _ person: SQLValue, _ score: SQLValue) -> Bool {
+        guard let hint else { return person.isNull && score.isNull }
+        return !person.isNull && person.i == hint.0 && !score.isNull && score.d == Double(hint.1)
     }
 
     var beforeSaving: () throws -> Void = {}         // tests: something the user does while faces are being compared
@@ -160,7 +167,7 @@ public struct Clusterer {
     public func run(_ db: Database) throws { try regroup(db); try Self.cats.regroup(db) }
     private func regroup(_ db: Database) throws {
         let rows = try db.run("""
-            SELECT f.id,f.photo_id,f.embedding,f.quality,f.w*(CASE WHEN p.orientation>=5 THEN p.height ELSE p.width END),f.locked,f.cluster_id
+            SELECT f.id,f.photo_id,f.embedding,f.quality,f.w*(CASE WHEN p.orientation>=5 THEN p.height ELSE p.width END),f.locked,f.cluster_id,f.fit,f.suggested_id,f.score
             FROM face f JOIN photo p ON p.id=f.photo_id WHERE f.confirmed=0 AND f.ignored=0 AND f.model=? AND length(f.embedding)=1024 AND \(Library.listed) ORDER BY f.id
             """, [.text(model)])
         var v = [Float](); v.reserveCapacity(rows.count * Self.dim)
@@ -180,8 +187,28 @@ public struct Clusterer {
             var next = try db.int("SELECT coalesce(max(cluster_id),0)+1 FROM face")
             for (i, it) in items.enumerated() {
                 let c = number[g[i]] ?? { number[g[i]] = next; next += 1; return next - 1 }()
+                if !rows[i][6].isNull, rows[i][6].i == c, !rows[i][7].isNull, rows[i][7].d == Double(fit[i]), Self.same(hint[i], rows[i][8], rows[i][9]) { continue }
                 try db.run("UPDATE face SET cluster_id=?,fit=?,suggested_id=(SELECT id FROM person WHERE id=? AND NOT EXISTS(SELECT 1 FROM face_rejection WHERE face_id=face.id AND person_id=person.id)),score=? WHERE id=? AND confirmed=0 AND ignored=0 AND locked=? AND cluster_id IS ?",
                            [.int(c), .real(Double(fit[i])), .opt(hint[i]?.0), hint[i].map { .real(Double($0.1)) } ?? .null, .int(it.id), rows[i][5], rows[i][6]])
+            }
+        }
+    }
+}
+
+/// Comparing faces takes every processor, which the workers reading photos on the same computer need. While photos wait,
+/// it is done on one thread. Asked again before each batch, so that a long run speeds up once the reading is over.
+public enum Spread {
+    nonisolated(unsafe) public static var photosWaiting: () -> Bool = { false }
+    static func run(_ count: Int, _ body: (Int) -> Void) {
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        var next = 0
+        while next < count {
+            if photosWaiting() {
+                body(next); next += 1
+            } else {
+                let from = next, batch = min(2 * cores, count - from)
+                DispatchQueue.concurrentPerform(iterations: batch) { body(from + $0) }
+                next += batch
             }
         }
     }

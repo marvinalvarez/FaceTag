@@ -2,7 +2,7 @@ import Foundation
 
 /// Stars the user gave in FaceTag, kept until they are written, like names. The last change counts: `session` and `file` are what Capture One's
 /// session and the .xmp file said at that moment ("" = none, nil = not known). If one of them says something else now, it was changed later.
-public struct Stars: Equatable, Sendable {
+public struct Stars: Equatable, Codable, Sendable {
     let mine: Int; var session: String?, file: String?
 
     /// No stars is written in several ways.

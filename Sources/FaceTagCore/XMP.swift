@@ -26,14 +26,16 @@ public struct NamedRegion: Codable, Hashable, Sendable {
 
 /// How to add a name to a file whose face boxes were stated for a picture of another shape than the photo. The user chooses.
 /// keep: the boxes there stay, and the new one is written the way they are. replace: they go. names: no box is written.
-public enum BoxFix: String, Sendable, CaseIterable { case keep, replace, names }
+public enum BoxFix: String, Codable, Sendable, CaseIterable { case keep, replace, names }
 
 /// What a sidecar should say about people.
-public struct PeopleTags: Equatable, Sendable {
+public struct PeopleTags: Equatable, Codable, Sendable {
     public var names: [String], regions: [NamedRegion], width: Int, height: Int
     public var pets: Set<String> = []        // which of the names are animals: under Pets instead of People, and not a person shown
     var orientation = 1                      // of the photo, as EXIF counts
     public var fix: BoxFix?
+    /// Those of the boxes that are on a face FaceTag found itself, not one drawn by hand or taken from a file. Set for upside-down photos.
+    public var found: [NamedRegion]?
     public init(names: [String], regions: [NamedRegion], width: Int, height: Int, pets: Set<String> = [], orientation: Int = 1) { self.pets = pets; self.orientation = orientation; self.names = names; self.regions = regions; self.width = width; self.height = height }
 }
 
@@ -234,6 +236,23 @@ public enum XMPEditor {
             if let i = gone.firstIndex(where: { $0.region.name == r.name || overlap($0.region.rect, r.rect) >= 0.5 }) { carry(gone.remove(at: i).li, to: li) }
             now.regions.append(r); changed = true
         }
+        // Boxes of an upside-down photo written before FaceTag said how they are meant (0.14.2 and older) get the mark now. A face FaceTag
+        // found itself must be where one of them says, read as on the photo as stored: a box that only came from a file proves nothing.
+        var marked: [NamedRegion] = []
+        if tags.orientation == 3, other == nil, let i = items {
+            func unmarked(on faces: [NamedRegion]) -> [(li: XMLElement, region: NamedRegion)] {
+                kids(i).compactMap { li in
+                    guard field(li, "Rotation", rs) == nil, let o = region(li), faces.contains(where: { $0.name == o.name && overlap($0.rect, o.rect) >= 0.5 }) else { return nil }
+                    return (li, o)
+                }
+            }
+            if !unmarked(on: tags.found ?? []).isEmpty {
+                for u in unmarked(on: tags.regions) {
+                    _ = make(u.li.elements(forLocalName: "Description", uri: rdf).first ?? u.li, "mwg-rs", rs, "Rotation", "3.14159")
+                    marked.append(u.region); changed = true
+                }
+            }
+        }
         if let i = items, kids(i).isEmpty, made.remove("Regions") != nil { box?.detach() }
         now.made = now.isEmpty || made.isEmpty ? nil : made.sorted()
         let taken = try session.map { try take(d, $0, people: people.union(names)) } ?? Taken()
@@ -242,7 +261,7 @@ public enum XMPEditor {
         var out = doc.xmlData(options: [.nodePreserveAll])
         // Foundation adds an XML declaration; keep the file's own style.
         if start.range(of: Data("<?xml ".utf8)) == nil, out.starts(with: Data("<?xml ".utf8)), let e = out.range(of: Data("?>".utf8)) { out = Data(out[e.upperBound...].drop { $0 == 10 }) }
-        try verify(start, out, managed: was, now: now, names: names + words.filter { !names.contains($0) }, persons: persons, paths: paths + extra, taken: taken, redrawn: redrawn ? (tags.width, tags.height) : nil)
+        try verify(start, out, managed: was, now: now, names: names + words.filter { !names.contains($0) }, persons: persons, paths: paths + extra, taken: taken, redrawn: redrawn ? (tags.width, tags.height) : nil, marked: marked)
         func uniq(_ a: [String]) -> [String] { Array(Set(a.map { leaf($0) ?? $0 })).sorted() }
         return (out, now, uniq(added), uniq(removed).filter { !names.contains($0) }, taken.notes)
     }
@@ -255,7 +274,7 @@ public enum XMPEditor {
     }
 
     /// Parses the result again and compares it with the original. Throws if anything outside FaceTag's own entries differs.
-    static func verify(_ a: Data, _ b: Data, managed was: Managed, now: Managed, names: [String], persons: [String]? = nil, paths: [String]? = nil, taken: Taken = Taken(), redrawn: (Int, Int)? = nil) throws {
+    static func verify(_ a: Data, _ b: Data, managed was: Managed, now: Managed, names: [String], persons: [String]? = nil, paths: [String]? = nil, taken: Taken = Taken(), redrawn: (Int, Int)? = nil, marked: [NamedRegion] = []) throws {
         let bad = XMPConflict(description: "safety check failed: unrelated metadata would have changed")
         // What came from Capture One: exactly the wanted value, and every other part of the same property as before. Everything else: untouched.
         let but = Set(taken.parts.keys)
@@ -269,15 +288,17 @@ public enum XMPEditor {
         func check(_ o: [String], _ n: [String], _ mine: [String], _ want: [String]) throws { guard o.filter({ !mine.contains($0) || want.contains($0) }) == n.filter({ o.contains($0) }), want.allSatisfy(n.contains), n.allSatisfy({ o.contains($0) || want.contains($0) }) else { throw bad } }
         try check(x.subject, y.subject, was.subject, names + taken.words); try check(x.person, y.person, was.person, persons ?? names)
         try check(x.hierarchy, y.hierarchy, was.hierarchy, (paths ?? names.map { "People|" + $0 }) + taken.paths)
-        guard try foreignRegions(a, was.regions) == foreignRegions(b, now.regions + was.regions) else { throw bad }
+        guard try foreignRegions(a, was.regions) == foreignRegions(b, now.regions + was.regions, marked: marked) else { throw bad }
     }
     private static let ours: Set<String> = [dc + "subject", lr + "hierarchicalSubject", ext + "PersonInImage", rs + "Regions"]
-    static func canon(_ e: XMLElement) -> String {
-        let at = (e.attributes ?? []).map { "\($0.uri ?? "")\($0.localName ?? "")=\($0.stringValue ?? "")" }.sorted().joined(separator: ";"), k = kids(e)
-        return "<\(e.uri ?? "")\(e.localName ?? "") \(at)>" + (k.isEmpty ? (e.stringValue ?? "") : k.map(canon).joined()) + "</>"
+    /// `unturned`: leaves out the mark of an upside-down box.
+    static func canon(_ e: XMLElement, unturned: Bool = false) -> String {
+        let at = (e.attributes ?? []).map { "\($0.uri ?? "")\($0.localName ?? "")=\($0.stringValue ?? "")" }.sorted().joined(separator: ";")
+        let k = kids(e).filter { !(unturned && $0.localName == "Rotation" && $0.uri == rs && $0.stringValue == "3.14159") }
+        return "<\(e.uri ?? "")\(e.localName ?? "") \(at)>" + (k.isEmpty ? (e.stringValue ?? "") : k.map { canon($0, unturned: unturned) }.joined()) + "</>"
     }
     static func facts(_ data: Data, _ but: Set<String> = []) throws -> [String] {
-        let (doc, d) = try parse(data); var out = d.flatMap { e in kids(e).filter { !ours.contains(($0.uri ?? "") + ($0.localName ?? "")) && !but.contains(($0.uri ?? "") + ($0.localName ?? "")) }.map(canon) }
+        let (doc, d) = try parse(data); var out = d.flatMap { e in kids(e).filter { !ours.contains(($0.uri ?? "") + ($0.localName ?? "")) && !but.contains(($0.uri ?? "") + ($0.localName ?? "")) }.map { canon($0) } }
         for e in d { out += (e.attributes ?? []).filter { !but.contains(($0.uri ?? "") + ($0.localName ?? "")) }.map { "@\($0.uri ?? "")\($0.localName ?? "")=\($0.stringValue ?? "")" }.sorted() }
         out += (doc.rootElement()?.attributes ?? []).map { "@\($0.localName ?? "")=\($0.stringValue ?? "")" }
         return out
@@ -297,9 +318,9 @@ public enum XMPEditor {
         if let r = try property(d, "Regions", rs) { o["Regions"] = around(r) }
         return o
     }
-    private static func foreignRegions(_ data: Data, _ mine: [NamedRegion]) throws -> [String] {
+    private static func foreignRegions(_ data: Data, _ mine: [NamedRegion], marked: [NamedRegion] = []) throws -> [String] {
         let (_, d) = try parse(data)
         guard let l = try property(d, "Regions", rs).flatMap({ child($0, "RegionList", rs) }) else { return [] }
-        return kids(try bag(l)).filter { li in guard let r = region(li) else { return true }; return !mine.contains { $0.same(r) } }.map(canon)
+        return kids(try bag(l)).filter { li in guard let r = region(li) else { return true }; return !mine.contains { $0.same(r) } }.map { li in canon(li, unturned: region(li).map { r in marked.contains { $0.same(r) } } ?? false) }
     }
 }

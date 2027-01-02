@@ -1,4 +1,18 @@
 # Changelog
+## 0.29.2 - 28 Dec 2026
+- Face boxes of upside-down photos written by 0.14.2 or older now get the mark that LightCraft needs: Review XMPs lists the file as
+  "face boxes only". Only where a face FaceTag found itself confirms how the boxes are meant; boxes drawn by hand alone stay as they are.
+- The counts in the sidebar, the People list and an opened group are faster in a large library (database version 16).
+- Review XMPs checks several photos at once, much faster on a NAS. A JPEG that has to be looked into is no longer read whole.
+- Split Off on a named person's page: takes the name off the selected faces and puts them in a group of their own (two undo steps).
+- Naming is faster in a large library, a scan no longer holds the catalog locked while it reads the drive, and stars given while an
+  .xmp file is being written are kept for the next write.
+
+## 0.29.1 - 27 Dec 2026
+- Much faster reading of new photos in a large library with many names still to be written: only the names of the photo just read and
+  its pair are looked at, and only faces that changed are saved after grouping.
+## 0.29.0 - 27 Dec 2026
+- A group, a person, Likely and Ignored can show Headshots or the Full Photo each face is in, with the face marked. The choice is kept.
 ## 0.28.0 - 26 Dec 2026
 - Click a folder in the sidebar to see every photo in it, with the face boxes and names drawn on them. Filter by With faces, To name, Named or
   No faces, search, and click a photo or a box to open it. Each folder has a progress bar.

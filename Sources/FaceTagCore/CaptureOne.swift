@@ -2,7 +2,7 @@ import Foundation
 
 /// What a Capture One session knows about a photo, from CaptureOne/Settings…/NAME.cos beside it. FaceTag never writes there.
 /// Loading a sidecar in Capture One replaces its metadata with what the sidecar says, so FaceTag puts it all in. Catalogs keep theirs elsewhere.
-struct SessionInfo: Equatable, Sendable {
+struct SessionInfo: Equatable, Codable, Sendable {
     /// By Capture One's own key. `set` is what the user entered ("" = cleared); `read` is what Capture One found in the photo or in an older sidecar.
     var set: [String: String] = [:], read: [String: String] = [:]
     /// Worth a sidecar even if nobody is named: the user entered something, now or before Capture One's last sync. Creator and copyright alone come

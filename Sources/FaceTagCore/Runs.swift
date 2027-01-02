@@ -139,7 +139,8 @@ public final class Runs {
             r.filesFound = l.files; r.eligible = l.seen; r.new = l.added; r.changed = l.changed; r.missing = l.missing
             start.note("Found \(l.seen) photos: \(l.added) new, \(l.changed) changed, \(l.missing) missing")
             if l.recognised > 0 { start.note("\(l.recognised) of the new photos were tagged before in another folder. Their names came along."); r.next.append("\(l.recognised) photos were tagged before in another folder. Their names came along, so you do not have to name them again.") }
-            var fromFiles = try s.readSidecars(root: rid), settled = try s.catchUp(root: rid)
+            var fromFiles = try s.readSidecars(root: rid); let fromSession = try s.readSessions(root: rid); var settled = try s.catchUp(root: rid)
+            if fromSession > 0 { start.note("\(fromSession) names were taken from a Capture One session") }
             if fromFiles > 0 { start.note("\(fromFiles) names were read from .xmp files") }
             var last = Date(), grouped = Date.distantPast, pause = 0.0, times = 0
             func read(_ title: String, closer: Bool, _ log: [String], _ tell: @escaping (ScanProgress) -> Void) throws -> ScanProgress {
@@ -219,7 +220,7 @@ public final class Runs {
                 if s == .conflict || s == .skipped || s == .failed || !note.isEmpty { r.lines.append(.init(file: it.sidecar, status: s.rawValue, note: note)) }
                 bad = s == .failed || (s == .conflict && !Scanner.isFolder(root.path)) ? bad + 1 : 0
                 if bad >= 5 { stopped = true; r.next.append("Stopped after 5 failures in a row. Check the connection, then preview and write again."); break }
-                if n % 20 == 0 { progress(n, items.count) }
+                if n % 5 == 0 { progress(n, items.count) }
             }
             r.status = control.cancelled ? "cancelled" : stopped ? "partial" : r.writeFailed + r.conflicts > 0 ? "completed with problems" : "completed"
             try w.recover(); try count(&r, id)

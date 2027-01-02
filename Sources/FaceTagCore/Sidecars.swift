@@ -17,6 +17,8 @@ enum SidecarName {
         guard files.allSatisfy({ rank(photo) <= rank($0) }) else { return full }
         return !exists(shared) && exists(full) ? full : shared          // LightCraft reads either; the one that is there is kept
     }
+    /// The same with the files already listed, looked up in `root`.
+    static func of(_ photo: String, among files: [String], in root: String) -> String { of(photo, among: files) { there(root + "/" + $0) } }
     /// The same for a single photo, looked up on disk. `photo` is a full path, or relative to `root`.
     static func at(_ photo: String, in root: String = "") -> String {
         let base = root.isEmpty ? "" : root + "/", stem = (photo as NSString).deletingPathExtension
@@ -45,13 +47,29 @@ enum SidecarName {
     }
 }
 
+/// Does `body` for 0 to count - 1, several at once, and gives the results in order. On a NAS most of the time goes into waiting for each answer.
+func together<T>(_ count: Int, _ body: (Int) throws -> T) throws -> [T] {
+    var out = [Result<T, Error>?](repeating: nil, count: count)
+    let lock = NSLock(); var next = 0
+    DispatchQueue.concurrentPerform(iterations: min(16, count)) { _ in
+        while true {
+            lock.lock(); let i = next; next += 1; lock.unlock()
+            if i >= count { return }
+            let r = autoreleasepool { Result { try body(i) } }
+            lock.lock(); out[i] = r; lock.unlock()
+        }
+    }
+    return try out.map { try $0!.get() }
+}
+
 /// Metadata stored inside the photo itself. Once a photo has a sidecar, or the sidecar has face boxes, other apps stop reading those in the photo.
 enum Embedded {
     /// The XMP packet inside a photo, if it has one.
     static func packet(_ photo: String) -> Data? {
-        guard let d = tiff(photo) ?? (try? Data(contentsOf: URL(fileURLWithPath: photo), options: .mappedIfSafe)) else { return nil }
+        let jpeg = ["jpg", "jpeg"].contains((photo as NSString).pathExtension.lowercased())
+        guard let d = tiff(photo) ?? (jpeg ? start(photo) : try? Data(contentsOf: URL(fileURLWithPath: photo), options: .mappedIfSafe)) else { return nil }
         var found: Data?
-        if ["jpg", "jpeg"].contains((photo as NSString).pathExtension.lowercased()) {
+        if jpeg {
             let head = d.subdata(in: d.startIndex..<d.startIndex + min(d.count, 1 << 20))
             if let mark = head.range(of: Data("http://ns.adobe.com/xap/1.0/\0".utf8)), mark.lowerBound >= 4 {
                 let at = mark.lowerBound, end = at - 2 + (Int(head[at - 2]) << 8 | Int(head[at - 1]))
@@ -62,6 +80,12 @@ enum Embedded {
         }
         guard let p = found, p.range(of: Data("<!DOCTYPE".utf8)) == nil, p.range(of: Data("<!ENTITY".utf8)) == nil else { return nil }
         return p
+    }
+
+    private static func start(_ photo: String) -> Data? {
+        guard let h = FileHandle(forReadingAtPath: photo) else { return nil }
+        defer { try? h.close() }
+        return try? h.read(upToCount: 1 << 20) ?? Data()
     }
 
     /// Where to look in a raw file that is a TIFF, as NEF and DNG are: its first directory says where the XMP is (entry 700), so the megabytes of

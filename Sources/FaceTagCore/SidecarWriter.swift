@@ -16,12 +16,14 @@ public final class SidecarWriter {
     }
 
     public enum Status: String, Codable, Sendable { case create, update, unchanged, conflict, skipped, failed }
-    public struct Item: Identifiable, Sendable { public var id: String { sidecar }
+    public struct Item: Identifiable, Codable, Sendable { public var id: String { sidecar }
         public let sidecar: String, photos: [String], names: [String]; public var status: Status, added: [String] = [], removed: [String] = [], note = "", hash: String? = nil
         /// What this change takes over from Capture One, in words, and what it was worked out from.
         public var session: [String] = []; var info: SessionInfo?, people: Set<String> = []
         /// Stars given in FaceTag that this change writes, in words, and what was given.
         public var rated = ""; var stars: Stars?
+        /// Where what this change writes comes from: "facetag", "captureone", "photo" (what only the photo itself held).
+        public var sources: [String] = []
         let tags: PeopleTags, managed: Managed, root: Int64, seen: [Seen]
         /// The photos with the same name that were scanned, this one among them.
         var group: [String] = []
@@ -30,12 +32,12 @@ public final class SidecarWriter {
         var words: [String] = [], paths: [String] = [], edits: [String: String] = [:]           // keywords, see Keywords.swift
         /// Set when the face boxes in the file were stated for a picture of another shape, and there is a box to add.
         public var boxes: BoxQuestion? }
-    public struct BoxQuestion: Equatable, Sendable {
+    public struct BoxQuestion: Equatable, Codable, Sendable {
         public let canKeep: Bool        // the boxes in the file can stay, with the new one written their way
         public let chosen: BoxFix?
     }
     /// A photo as it was when it was scanned.
-    struct Seen: Sendable { let file: String, size: Int64, time: Double, mark: String? }
+    struct Seen: Codable, Sendable { let file: String, size: Int64, time: Double, mark: String? }
 
     static func hash(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
 
@@ -110,11 +112,29 @@ public final class SidecarWriter {
     // MARK: preview
 
     /// Works out every change without writing anything.
-    public func plan(control: RunControl = RunControl(), progress: (Int, Int) -> Void = { _, _ in }, soFar: (_ items: [Item], _ checked: Int, _ total: Int) -> Void = { _, _, _ in }) throws -> [Item] {
-        try Scanner(db: db).readSidecars(root: root.id)          // FaceTag shows what the .xmp files say now, with the changes not written yet
-        var tags: [Int64: Set<String>] = [:], boxes: [Int64: [(String, CGRect)]] = [:]
-        for r in try db.run("SELECT f.photo_id,n.name,f.x,f.y,f.w,f.h FROM face f JOIN photo p ON p.id=f.photo_id JOIN person n ON n.id=f.person_id WHERE p.root_id=? AND f.confirmed=1 AND f.ignored=0 ORDER BY f.id", [.int(root.id)]) {
+    public func plan(control: RunControl = RunControl(), progress: (Int, Int) -> Void = { _, _ in }, soFar: (_ items: [Item], _ checked: Int, _ total: Int) -> Void = { _, _, _ in }, reading: (Int, Int) -> Void = { _, _ in }) throws -> [Item] {
+        var nothing = Checked()
+        return try plan(&nothing, control: control, progress: progress, soFar: soFar, reading: reading)
+    }
+
+    /// As above, but after a first time it looks only at the photos something was decided about since `known` was made, and at
+    /// those whose file could not be dealt with then. Returns every change, the ones found before among them.
+    public func plan(_ known: inout Checked, control: RunControl = RunControl(), progress: (Int, Int) -> Void = { _, _ in }, soFar: (_ items: [Item], _ checked: Int, _ total: Int) -> Void = { _, _, _ in }, reading: (Int, Int) -> Void = { _, _ in }) throws -> [Item] {
+        var changed: Set<String>? = nil          // names of the photos to look at; nil: all
+        var only: Set<Int64>? = nil
+        if known.complete {
+            let now = try marks()
+            var keys = Set(now.keys.filter { known.marks[$0] != now[$0] })
+            for i in known.items where [.conflict, .skipped, .failed].contains(i.status) { keys.formUnion(i.photos.map(Checked.key).filter { now[$0] != nil }) }
+            changed = keys
+            only = Set(try db.run("SELECT id,rel_path FROM photo WHERE root_id=? AND missing=0", [.int(root.id)]).filter { keys.contains(Checked.key($0[1].s)) }.map { $0[0].i })
+        }
+        if only?.isEmpty != true { try Scanner(db: db).readSidecars(root: root.id, only: only, tick: reading) }          // FaceTag shows what the .xmp files say now, with the changes not written yet
+        let current = try marks()          // as of what is read below: a change made while the files are looked at is found next time
+        var tags: [Int64: Set<String>] = [:], boxes: [Int64: [(String, CGRect)]] = [:], detected: [Int64: [(String, CGRect)]] = [:]
+        for r in try db.run("SELECT f.photo_id,n.name,f.x,f.y,f.w,f.h,f.manual FROM face f JOIN photo p ON p.id=f.photo_id JOIN person n ON n.id=f.person_id WHERE p.root_id=? AND f.confirmed=1 AND f.ignored=0 ORDER BY f.id", [.int(root.id)]) {
             tags[r[0].i, default: []].insert(r[1].s); boxes[r[0].i, default: []].append((r[1].s, CGRect(x: r[2].d, y: r[3].d, width: r[4].d, height: r[5].d)))
+            if r[6].i == 0 { detected[r[0].i, default: []].append((r[1].s, CGRect(x: r[2].d, y: r[3].d, width: r[4].d, height: r[5].d))) }
         }
         for r in try db.run("SELECT t.photo_id,n.name FROM photo_person t JOIN photo p ON p.id=t.photo_id JOIN person n ON n.id=t.person_id WHERE p.root_id=?", [.int(root.id)]) { tags[r[0].i, default: []].insert(r[1].s) }
         var adds: [Int64: Set<String>] = [:], removes: [Int64: Set<String>] = [:], deleted: [Int64: Set<String>] = [:], moved: [Int64: Set<String>] = [:], asIs: [Int64: Set<String>] = [:]
@@ -148,13 +168,10 @@ public final class SidecarWriter {
         }
         var fixes: [Int64: BoxFix] = [:]
         for r in try db.run("SELECT b.photo_id,b.how FROM box_fix b JOIN photo p ON p.id=b.photo_id WHERE p.root_id=?", [.int(root.id)]) { fixes[r[0].i] = BoxFix(rawValue: r[1].s) }
-        var out: [Item] = []; var n = 0
-        for p in all {
-            n += 1; if n % 50 == 0 { progress(n, all.count) }
-            if !control.proceed() { break }
-            if n % 25 == 0 { soFar(out, n, all.count) }
+        // Nil if there is nothing to say about this photo. Several run at once, so it changes nothing outside itself.
+        func look(_ p: Photo, _ siblings: [String]) throws -> Item? {
             let group = share[(p.rel as NSString).deletingPathExtension.lowercased()] ?? [p]
-            let side = folders.sidecar(p.rel)
+            let side = SidecarName.of(p.rel, among: siblings, in: root.path)
             // A photo nobody was named on takes the names of the others with its name: all if it has no .xmp file yet, else those not written yet.
             let own = tags[p.id] ?? [], donors = decided.contains(p.id) || !own.isEmpty ? [] : group.filter { $0.id != p.id && tags[$0.id] != nil }
             let fresh = !FileManager.default.fileExists(atPath: root.path + "/" + side)
@@ -167,7 +184,7 @@ public final class SidecarWriter {
             let stars = given[p.id], rating = stars == nil ? "" : Stars.inFile((try? guarded(side)).flatMap { try? readFile($0) })
             let rate = stars.map { $0.counts(info, file: rating) && ($0.mine > 0 || !Stars.plain(rating).isEmpty) } ?? false, worth = rate || info?.worth(people) == true
             let edit = edits[p.id] ?? [:]
-            if names.isEmpty && remove.isEmpty && edit.isEmpty && !worth && unclear == nil { continue }
+            if names.isEmpty && remove.isEmpty && edit.isEmpty && !worth && unclear == nil { return nil }
             // Face boxes too. For a name without one here, that of the other photo of the same name, if both have the same shape: a cropped copy gets the names only.
             var shown = boxes[p.id] ?? []
             for o in group where o.id != p.id && abs(o.shape - p.shape) <= 0.02 * p.shape { let have = Set(shown.map(\.0)); shown += (boxes[o.id] ?? []).filter { !have.contains($0.0) } }
@@ -175,11 +192,12 @@ public final class SidecarWriter {
             for b in shown where add.contains(b.0) { let r = NamedRegion(name: XMPEditor.nfc(b.0), upright: b.1, orientation: p.orientation); if !regions.contains(where: { $0.same(r) }) { regions.append(r) } }
             let files = group.map(\.rel), sources = ([p] + donors).compactMap { seen[$0.id] }
             var said = PeopleTags(names: names, regions: regions, width: p.width, height: p.height, pets: pets.intersection(names), orientation: p.orientation); said.fix = fixes[p.id]
+            if p.orientation == 3 { said.found = group.flatMap { detected[$0.id] ?? [] }.filter { add.contains($0.0) }.map { NamedRegion(name: XMPEditor.nfc($0.0), upright: $0.1, orientation: p.orientation) } }
             var it = Item(sidecar: side, photos: [p.rel], names: names, status: .unchanged, tags: said, managed: Managed(), root: root.id, seen: sources, group: files)
             do {
                 if let unclear { throw unclear }
                 do { try ready(it.seen) } catch let e as XMPConflict { throw XMPConflict(description: e.description + (still(side, names + remove) ? ". Until then \(Self.warning)" : "")) }
-                try check(it.seen, group: files, files: folders.siblings(p.rel))
+                try check(it.seen, group: files, files: siblings)
                 let old = try readFile(try guarded(side)); it.hash = old.map(Self.hash)
                 let start = Embedded.seeded(root.path + "/" + p.rel, into: old)
                 // What is to be taken out. A box whose face has another name now gets that name.
@@ -225,6 +243,10 @@ public final class SidecarWriter {
                 let at = try guarded(side); it.sidecarNewer = old != nil && CaptureOne.older(than: at, root.path + "/" + p.rel)
                 let m = try XMPEditor.merge(start, managed: was, tags: it.tags, session: Self.session(it, old), people: it.people, words: it.words, paths: it.paths); it.session = m.session
                 if rate, let s = stars, let f = m.session.first, f.hasPrefix("\(s.mine) star") { it.rated = f; it.session.removeFirst() }       // stars always come first
+                if m.data != nil {
+                    let ours = m.session.isEmpty || (try? XMPEditor.merge(start, managed: was, tags: it.tags, session: nil, people: it.people, words: it.words, paths: it.paths).data) != nil
+                    it.sources = (ours || !it.rated.isEmpty ? ["facetag"] : []) + (it.session.isEmpty ? [] : ["captureone"]) + (start != old ? ["photo"] : [])
+                }
                 it.status = m.data == nil ? .unchanged : old == nil ? .create : .update; it.added = m.added; it.removed = m.removed
                 if !m.session.isEmpty { it.note = [it.rated, it.session.isEmpty ? "" : "From Capture One: " + it.session.joined(separator: ", ")].filter { !$0.isEmpty }.joined(separator: ". ") }
                 else if it.status == .update && m.added.isEmpty && m.removed.isEmpty { it.note = "face boxes only" }
@@ -234,9 +256,28 @@ public final class SidecarWriter {
                 }
                 let elsewhere = m.removed.filter((deleted[p.id] ?? []).contains); if !elsewhere.isEmpty { it.note = [it.note, "Deleted in another app: " + elsewhere.joined(separator: ", ")].filter { !$0.isEmpty }.joined(separator: ". ") }
             } catch { it.status = .conflict; it.note = "\(error)" }
-            if names.isEmpty && it.status == .unchanged { continue }        // nobody named and nothing to change
-            out.append(it)
+            return names.isEmpty && it.status == .unchanged ? nil : it        // nobody named and nothing to change
         }
+        var out: [Item] = []; var n = 0, stopped = false
+        let wanted = changed.map { keys in all.filter { keys.contains(Checked.key($0.rel)) } } ?? all
+        for start in stride(from: 0, to: wanted.count, by: 50) {
+            if !control.proceed() { stopped = true; break }
+            let part = wanted[start..<min(start + 50, wanted.count)].map { ($0, folders.siblings($0.rel)) }          // the folder listings are kept here, so one at a time
+            out += try together(part.count) { try look(part[$0].0, part[$0].1) }.compactMap { $0 }
+            n += part.count
+            if n < wanted.count { progress(n, wanted.count); soFar(out, n, wanted.count) }          // the last ones come with the answer
+        }
+        if let changed {
+            out += known.items.filter { i in i.photos.first.map { let k = Checked.key($0); return !changed.contains(k) && current[k] != nil } ?? false }
+            out.sort { ($0.photos.first ?? "") < ($1.photos.first ?? "") }
+        }
+        if stopped { return out }          // not everything was looked at: the next check starts from the same place
+        if let changed {
+            var marks = known.marks.filter { current[$0.key] != nil }
+            for k in changed { marks[k] = current[k] }
+            known.marks = marks
+        } else { known.marks = current; known.complete = true }
+        known.items = out
         return out
     }
 
@@ -294,7 +335,8 @@ public final class SidecarWriter {
             for (word, now) in it.edits { try db.run("DELETE FROM keyword WHERE word=? AND now=? AND photo_id=\(photo)", [.text(word), .text(now)] + at) }
             // The file says what is still to be written; a name given while this ran stays on the list.
             try Scanner(db: db).readSidecars(root: root.id, only: Set(try db.run("SELECT id FROM photo WHERE root_id=? AND rel_path=?", [.int(root.id), .text(it.photos[0])]).map { $0[0].i }))
-            try db.run("UPDATE photo SET stars=NULL,stars_c1=NULL,stars_file=NULL WHERE root_id=? AND rel_path=?", [.int(root.id), .text(it.photos[0])])
+            // Only the stars that were written: others given while this ran are still to be written.
+            try db.run("UPDATE photo SET stars=NULL,stars_c1=NULL,stars_file=NULL WHERE root_id=? AND rel_path=? AND stars IS ?", [.int(root.id), .text(it.photos[0]), it.stars.map { .int(Int64($0.mine)) } ?? .null])
             guard photos.map(Self.fingerprint) == before else { return (.failed, "SAFETY: a photo changed on disk during the write") }
             return (it.hash == nil ? .create : .update, "")
         } catch { return (.failed, "\(error)") }

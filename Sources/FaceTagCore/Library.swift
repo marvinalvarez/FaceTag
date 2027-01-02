@@ -79,16 +79,19 @@ public final class Library {
             """).map { PersonRow(id: $0[0].i, name: $0[1].s, faces: Int($0[2].i), photos: Int($0[3].i), cover: $0[4].isNull ? nil : $0[4].i) }
     }
 
-    public func groups(minFaces: Int = 1) throws -> [GroupRow] {
-        try db.run("""
-            WITH u AS (SELECT f.* FROM face f JOIN photo p ON p.id=f.photo_id WHERE f.confirmed=0 AND f.ignored=0 AND f.cluster_id IS NOT NULL AND p.missing=0 AND \(Self.listed)),
-            best AS (SELECT cluster_id,id,row_number() OVER (PARTITION BY cluster_id ORDER BY quality DESC) k FROM u),
-            hint AS (SELECT cluster_id,suggested_id,count(*) n,row_number() OVER (PARTITION BY cluster_id ORDER BY count(*) DESC) k FROM u WHERE suggested_id IS NOT NULL GROUP BY cluster_id,suggested_id),
-            g AS (SELECT cluster_id,count(*) n,count(DISTINCT photo_id) m FROM u GROUP BY cluster_id HAVING count(*)>=?)
-            SELECT g.cluster_id,g.n,g.m,b.id,CASE WHEN h.n*2>g.n THEN h.suggested_id END,CASE WHEN h.n*2>g.n THEN p.name END FROM g JOIN best b ON b.cluster_id=g.cluster_id AND b.k=1
-            LEFT JOIN hint h ON h.cluster_id=g.cluster_id AND h.k=1 LEFT JOIN person p ON p.id=h.suggested_id ORDER BY g.m DESC,g.cluster_id
-            """, [.int(Int64(minFaces))]).map { GroupRow(id: $0[0].i, faces: Int($0[1].i), photos: Int($0[2].i), cover: $0[3].i, suggestion: $0[4].isNull ? nil : $0[4].i, suggestedName: $0[5].isNull ? nil : $0[5].s) }
+    /// Read from the index face_grouped alone: a face's own row holds its embedding and picture, and reading past them is slow.
+    /// The cover is the group's best face; a group has a suggested name when more than half of its faces suggest it.
+    public func groups(minFaces: Int = 1, only: Int64? = nil) throws -> [GroupRow] {
+        let open = Self.open(one: only != nil), id = only.map { [SQLValue.int($0)] } ?? []
+        return try db.run("""
+            WITH g AS MATERIALIZED (SELECT f.cluster_id c,count(*) n,count(DISTINCT f.photo_id) m,f.id cover,max(f.quality) \(open) GROUP BY f.cluster_id HAVING count(*)>=?),
+            h AS MATERIALIZED (SELECT f.cluster_id c,f.suggested_id s,count(*) n \(open) AND f.suggested_id IS NOT NULL GROUP BY f.cluster_id,f.suggested_id)
+            SELECT g.c,g.n,g.m,g.cover,h.s,p.name FROM g LEFT JOIN h ON h.c=g.c AND h.n*2>g.n LEFT JOIN person p ON p.id=h.s ORDER BY g.m DESC,g.c
+            """, id + [.int(Int64(minFaces))] + id).map { GroupRow(id: $0[0].i, faces: Int($0[1].i), photos: Int($0[2].i), cover: $0[3].i, suggestion: $0[4].isNull ? nil : $0[4].i, suggestedName: $0[5].isNull ? nil : $0[5].s) }
     }
+    /// How many groups are a single face, without listing them.
+    public func singleCount() throws -> Int { Int(try db.int("SELECT count(*) FROM (SELECT 1 \(Self.open(one: false)) GROUP BY f.cluster_id HAVING count(*)=1)")) }
+    private static func open(one: Bool) -> String { "FROM face f CROSS JOIN photo p ON p.id=f.photo_id WHERE f.confirmed=0 AND f.ignored=0 AND \(one ? "f.cluster_id=?" : "f.cluster_id IS NOT NULL") AND p.missing=0 AND \(listed)" }
 
     /// Leaves out folders the user removed. What was decided there is kept, but must not be shown, grouped or changed.
     static let listed = "p.root_id IN (SELECT id FROM library_root WHERE removed=0)"
@@ -97,7 +100,8 @@ public final class Library {
             .map { FaceRow(id: $0[0].i, photo: $0[1].i, file: $0[2].s, box: CGRect(x: $0[3].d, y: $0[4].d, width: $0[5].d, height: $0[6].d), person: $0[7].isNull ? nil : $0[7].i, name: $0[8].isNull ? nil : $0[8].s,
                            confirmed: $0[9].i == 1, fit: $0[10].d, suggestion: $0[11].isNull ? nil : $0[11].i, score: $0[12].d, ignored: $0[13].i == 1, manual: $0[14].i == 1) }
     }
-    public func faces(group: Int64) throws -> [FaceRow] { try faces("f.cluster_id=? AND f.confirmed=0 AND f.ignored=0 AND p.missing=0 AND \(Self.listed) ORDER BY f.fit,f.id", [.int(group)]) }
+    /// Best fit first, so the faces that belong together can be chosen in one Shift-click.
+    public func faces(group: Int64) throws -> [FaceRow] { try faces("f.cluster_id=? AND f.confirmed=0 AND f.ignored=0 AND p.missing=0 AND \(Self.listed) ORDER BY f.fit DESC,f.id", [.int(group)]) }
     /// Only from folders in the list.
     public func faces(person: Int64) throws -> [FaceRow] { try faces("f.person_id=? AND f.confirmed=1 AND p.missing=0 AND \(Self.listed) ORDER BY p.rel_path", [.int(person)]) }
     public func faces(photo: Int64) throws -> [FaceRow] { try faces("f.photo_id=? AND f.ignored<>2 ORDER BY f.x", [.int(photo)]) }
@@ -107,6 +111,16 @@ public final class Library {
     public func suggestions() throws -> [(PersonRow, [FaceRow])] {
         let all = Dictionary(grouping: try faces("f.confirmed=0 AND f.ignored=0 AND f.suggested_id IS NOT NULL AND p.missing=0 AND \(Self.listed) ORDER BY f.score DESC", []), by: { $0.suggestion! })
         return try people().compactMap { p in all[p.id].map { (p, $0) } }
+    }
+    /// The numbers beside Likely and Ignored, and the names to choose from, without loading the faces or working out the People list.
+    public func likelyCount() throws -> Int { Int(try db.int("SELECT count(*) FROM face f CROSS JOIN photo p ON p.id=f.photo_id CROSS JOIN person n ON n.id=f.suggested_id WHERE f.suggested_id IS NOT NULL AND f.confirmed=0 AND f.ignored=0 AND p.missing=0 AND \(Self.listed)")) }
+    public func ignoredCount() throws -> Int { Int(try db.int("SELECT count(*) FROM face f CROSS JOIN photo p ON p.id=f.photo_id WHERE f.ignored=1 AND p.missing=0 AND \(Self.listed)")) }
+    /// Everyone with a photo in a listed folder, in the order of `people()`.
+    public func peopleNames() throws -> [String] {
+        try db.run("""
+            SELECT n.name FROM person n WHERE EXISTS(SELECT 1 FROM face f JOIN photo p ON p.id=f.photo_id WHERE f.person_id=n.id AND f.confirmed=1 AND p.missing=0 AND \(Self.listed))
+            OR EXISTS(SELECT 1 FROM photo_person t JOIN photo p ON p.id=t.photo_id WHERE t.person_id=n.id AND p.missing=0 AND \(Self.listed)) ORDER BY n.name COLLATE NOCASE
+            """).map { $0[0].s }
     }
     public func thumb(_ face: Int64) -> Data? { (try? db.run("SELECT thumb FROM face WHERE id=?", [.int(face)]))?.first?[0].b }
     public func photoTags(_ photo: Int64) throws -> [(Int64, String)] { try db.run("SELECT p.id,p.name FROM photo_person t JOIN person p ON p.id=t.person_id WHERE t.photo_id=? ORDER BY p.name", [.int(photo)]).map { ($0[0].i, $0[1].s) } }
@@ -226,13 +240,17 @@ public final class Library {
 
     /// Files of one photo, such as a raw file and its JPEG (same folder, same name), keep the same names: what was added to one or taken off
     /// it and is not written yet is done to the others too. Of two changes that disagree, the later one counts.
-    func keepPairs() throws {
-        func has(_ photo: String) -> String { "(EXISTS(SELECT 1 FROM face WHERE photo_id=\(photo) AND person_id=n.id AND confirmed=1) OR EXISTS(SELECT 1 FROM photo_person WHERE photo_id=\(photo) AND person_id=n.id))" }
+    /// `near`: only the names that concern these photos and their pairs. A photo just read changes nothing else, and going through
+    /// every name still waiting to be written, after each photo, took most of the time of reading one in a large library.
+    func keepPairs(near: Set<Int64>? = nil) throws {
+        let these = near.map { " AND u.photo_id IN (SELECT b.id FROM photo a JOIN photo b ON b.root_id=a.root_id AND b.stem=a.stem WHERE a.id IN (\($0.map(String.init).joined(separator: ","))))" } ?? ""
+        // By the photo, never by the person: someone with thousands of faces made this take seconds, after every change.
+        func has(_ photo: String) -> String { "(EXISTS(SELECT 1 FROM face INDEXED BY face_photo WHERE photo_id=\(photo) AND person_id=n.id AND confirmed=1) OR EXISTS(SELECT 1 FROM photo_person WHERE photo_id=\(photo) AND person_id=n.id))" }
         func boxes(_ which: String, _ a: [SQLValue]) throws -> [(id: SQLValue, box: CGRect)] { try db.run("SELECT id,x,y,w,h FROM face WHERE stale=0 AND \(which)", a).map { ($0[0], CGRect(x: $0[1].d, y: $0[2].d, width: $0[3].d, height: $0[4].d)) } }
         for added in [0, 1] as [Int64] {       // removals first, so that a face that got another name is free for it
             let rows = try db.run("""
                 SELECT p.id,q.id,n.id FROM unsaved u JOIN photo p ON p.id=u.photo_id JOIN photo q ON q.root_id=p.root_id AND q.stem=p.stem AND q.id<>p.id AND q.missing=0 AND q.held=0
-                JOIN person n ON n.name=u.name WHERE u.added=? AND p.missing=0 AND p.held=0 AND \(added == 1 ? has("p.id") + " AND NOT " : "")\(has("q.id"))
+                JOIN person n ON n.name=u.name WHERE u.added=?\(these) AND p.missing=0 AND p.held=0 AND \(added == 1 ? has("p.id") + " AND NOT " : "")\(has("q.id"))
                 AND NOT EXISTS(SELECT 1 FROM unsaved v WHERE v.photo_id=q.id AND v.name=u.name AND v.added<>u.added AND v.rowid>u.rowid)
                 """, [.int(added)])
             for r in rows {
@@ -521,9 +539,14 @@ public final class Library {
 
     /// Someone who is in the photo without a visible face.
     public func tag(photos: [Int64], name raw: String) throws {
-        let known = try find(try Self.clean(name: raw)), p = try person(named: raw)
-        let new = try photos.filter { try db.int("SELECT count(*) FROM photo_person WHERE photo_id=? AND person_id=?", [.int($0), .int(p)]) == 0 }
-        try db.transaction { for i in new { try db.run("INSERT INTO photo_person VALUES(?,?)", [.int(i), .int(p)]) }; try log("tagphoto", new.count) }
+        let known = try find(try Self.clean(name: raw))
+        var p: Int64 = 0, new: [Int64] = []
+        // In one step, so that a scan at work beside this cannot take the same number for someone else.
+        try db.transaction {
+            p = try person(named: raw)
+            new = try photos.filter { try db.int("SELECT count(*) FROM photo_person WHERE photo_id=? AND person_id=?", [.int($0), .int(p)]) == 0 }
+            for i in new { try db.run("INSERT INTO photo_person VALUES(?,?)", [.int(i), .int(p)]) }; try log("tagphoto", new.count)
+        }
         push("Tag \(new.count) photos") { [self] in for i in new { try db.run("DELETE FROM photo_person WHERE photo_id=? AND person_id=?", [.int(i), .int(p)]) }; if known == nil { try forget(p) } }
     }
     public func untag(photo: Int64, person: Int64) throws {

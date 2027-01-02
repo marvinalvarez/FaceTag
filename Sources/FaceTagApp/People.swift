@@ -152,6 +152,7 @@ struct FacesView: View {
                 Spacer()
                 if let p = person {
                     Button("Not \(p.name)") { m.act { try m.lib.reject(ids, person: p.id) } }.disabled(picked.ids.isEmpty).help("The selected faces are not \(p.name). They become unnamed again.")
+                    Button("Split Off") { splitOff(p) }.disabled(picked.ids.isEmpty || picked.ids.count == faces.count).help("Take the name \(p.name) off the selected faces and put them in a group of their own")
                     NameField(button: "Move to Name", tip: "Give the selected faces this name instead", disabled: picked.ids.isEmpty) { n in m.act { try m.lib.name(ids, n) } }
                 } else {
                     Button("Ignore") { m.act { try m.lib.ignore(ids) } }.disabled(picked.ids.isEmpty).help("Hide faces you do not want to name")
@@ -169,10 +170,15 @@ struct FacesView: View {
         .onChange(of: faces.map(\.id), initial: true) { m.cards = person == nil ? faces.map { Card(face: $0.id, group: nil) } : [] }
     }
     var ids: [Int64] { faces.map(\.id).filter(picked.ids.contains) }
+    /// Takes the name off, as Not does, then keeps the faces together as a group that regrouping leaves alone.
+    private func splitOff(_ p: PersonRow) {
+        let chosen = ids
+        if m.act({ try m.lib.reject(chosen, person: p.id) }) { m.act { try m.lib.split(chosen) } }
+    }
     func load() {
         let was = faces.first
         m.attempt { switch opened { case .person(let i): faces = try m.lib.faces(person: i); case .group(let i): faces = try m.lib.faces(group: i) } }
-        if !loaded { picked = Selection(person == nil ? Set(faces.map(\.id)) : []); loaded = true } else { picked.refresh(faces.map(\.id)) }
+        if !loaded { picked = Selection(person == nil ? Set(faces.filter { faces.count == 1 || strong($0.fit) }.map(\.id)) : []); loaded = true } else { picked.refresh(faces.map(\.id)) }
         if case .group(let g) = opened, let i = m.groups.firstIndex(where: { $0.id == g }) { let one = m.groups[i].faces == 1; later = (m.groups[(i + 1)...] + m.groups[..<i]).filter { ($0.faces == 1) == one }.map(\.id) }
         guard faces.isEmpty else { return }
         // The user named or ignored the last ones: on to the next group. If a scan regrouped them, back to the page.
@@ -180,19 +186,28 @@ struct FacesView: View {
     }
 }
 
+/// A similarity as a percentage. It says how alike two faces are, not how likely a name is right.
+func percent(_ v: Double) -> String { "\(Int((max(0, v) * 100).rounded()))%" }
+
+/// 60% or more as shown: such a face starts out selected.
+func strong(_ v: Double) -> Bool { (v * 100).rounded() >= 60 }
+
 struct FaceGrid: View {
     @Environment(Model.self) private var m
     let faces: [FaceRow]; @Binding var picked: Selection; var flag = false, score = false
     @AppStorage("thumbs") private var thumbs = 1.0          // the Size slider
+    @AppStorage("wholePhotos") private var whole = false          // Headshots or Full Photo
     @State private var width: CGFloat = 700
-    private var across: Int { max(1, Int((width - 32 + 10) / (104 * thumbs + 10))) }
+    private var cellWidth: CGFloat { (whole ? 230 : 104) * thumbs }
+    private var across: Int { max(1, Int((width - 32 + 10) / (cellWidth + 10))) }
     @State private var last: Int64?          // where the arrow keys are
     @State private var me = UUID()
     @State private var before = Selection()         // what was selected before the first click of a double click
     var body: some View {
         let twice = Set(Dictionary(grouping: faces, by: \.photo).values.filter { g in g.count > (Set(g.map(\.person)).count == 1 && g[0].confirmed ? Library.limit(g[0].name ?? "") : 1) }.flatMap { $0.map(\.id) })
-        ScrollViewReader { to in ScrollView { LazyVGrid(columns: [GridItem(.adaptive(minimum: 104 * thumbs), spacing: 10)], spacing: 10) { ForEach(faces) { f in cell(f, twice.contains(f.id)) } }.padding(16) }.onChange(of: m.follow) { if let c = m.follow, c.group == nil { to.scrollTo(c.face) } }.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 } }
+        ScrollViewReader { to in ScrollView { LazyVGrid(columns: [GridItem(.adaptive(minimum: cellWidth), spacing: 10)], spacing: 10) { ForEach(faces) { f in cell(f, twice.contains(f.id)) } }.padding(16) }.onChange(of: m.follow) { if let c = m.follow, c.group == nil { to.scrollTo(c.face) } }.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 } }
             .onChange(of: faces.map(\.id), initial: true) { _, ids in m.walk(.faces, me) { go(ids, $0, $1) } }.onDisappear { m.walk(.faces, me, nil) }
+            .toolbar { ToolbarItem { Picker("Show", selection: $whole) { Text("Headshots").tag(false); Text("Full Photo").tag(true) }.pickerStyle(.segmented).help("Show each face close up, or the whole photo it is in with the face marked") } }
     }
     func go(_ ids: [Int64], _ x: Int, _ y: Int) {
         if ids.isEmpty { return }; let now = (m.peek?.face.id).flatMap(ids.firstIndex) ?? last.flatMap(ids.firstIndex)
@@ -200,7 +215,7 @@ struct FaceGrid: View {
         last = ids[j]; if !m.show(Card(face: ids[j], group: nil)) { m.closePeek() }
     }
     func cell(_ f: FaceRow, _ twice: Bool) -> some View {
-        let on = picked.ids.contains(f.id), note = score ? String(format: "%.2f", f.score) : twice ? "Same photo" : flag && f.fit < 0.45 ? "Check" : ""
+        let on = picked.ids.contains(f.id), weak = flag && f.fit < 0.45, note = score ? percent(f.score) : twice ? "Same photo" : flag && faces.count > 1 ? percent(f.fit) : "", calm = score || !(twice || weak)
         return Button {
             if Model.doubled {
                 picked = before
@@ -210,12 +225,42 @@ struct FaceGrid: View {
                 picked.click(f.id, shift: NSEvent.modifierFlags.contains(.shift), order: faces.map(\.id))
             }
         } label: {
-            Thumb(face: f.id, size: 100 * thumbs).opacity(on ? 1 : 0.45)
+            Group { if whole { WholeFace(face: f) } else { Thumb(face: f.id, size: 100 * thumbs) } }.opacity(on ? 1 : whole ? 0.7 : 0.45)
                 .overlay { RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(on ? Theme.orange : .clear, lineWidth: 3) }
-                .overlay(alignment: .bottomLeading) { if !note.isEmpty { Text(note).font(.caption2).padding(.horizontal, 5).padding(.vertical, 2).background(score ? Theme.panel.opacity(0.85) : Theme.warn, in: RoundedRectangle(cornerRadius: Theme.radius)).foregroundStyle(score ? Theme.text : .black).padding(5) } }
+                .overlay(alignment: .bottomLeading) { if !note.isEmpty { Text(note).font(.caption2).padding(.horizontal, 5).padding(.vertical, 2).background(calm ? Theme.panel.opacity(0.85) : Theme.warn, in: RoundedRectangle(cornerRadius: Theme.radius)).foregroundStyle(calm ? Theme.text : .black).padding(5) } }
         }
-        .buttonStyle(.plain).peeks(f.id, m).accessibilityLabel(on ? "Selected face" : "Face not selected").help(f.tip(nil, "Click to \(on ? "deselect" : "select"). Shift-click selects a range. Double-click to see the photo large.") + (score ? "\nThe number shows similarity, not certainty." : note == "Same photo" ? "\nSame photo: another face here is in the same photo, so they are probably not one person, unless it is a collage." : note == "Check" ? "\nCheck: this face fits the others less well." : ""))
+        .buttonStyle(.plain).peeks(f.id, m).accessibilityLabel(on ? "Selected face" : "Face not selected").help(f.tip(nil, "Click to \(on ? "deselect" : "select"). Shift-click selects a range. Double-click to see the photo large.") + (score ? "\nHow alike this face is to the named ones, not the chance it is right. 60% or more is a strong match." : note == "Same photo" ? "\nSame photo: another face here is in the same photo, so they are probably not one person, unless it is a collage." : flag && !note.isEmpty ? "\nHow alike this face is to the rest of the group, not the chance it is right. 60% or more is a strong match and starts out selected." + (weak ? " This one fits less well." : "") : ""))
         .contextMenu { Button("Show Whole Photo") { m.attempt { m.photo = try m.lib.photo(f.photo) } }.help("Open the photo this face is in"); if !f.confirmed { Button(f.ignored ? "Restore Face" : "Ignore Face") { m.act { try m.lib.ignore([f.id], !f.ignored) } }.help(f.ignored ? "Offer this face for naming again" : "Stop offering this face for naming") }; Button("Delete Tag", role: .destructive) { m.act { try m.lib.delete([f.id]) } }.help(DeleteChip.help); if f.confirmed { Button("Do Not Use for Matching") { m.act { try m.lib.useAsExample([f.id], false) } }.help("Do not compare new faces with this one, for example because it is blurred"); Button("Use for Matching") { m.act { try m.lib.useAsExample([f.id], true) } }.help("Compare new faces with this one") } }
+    }
+}
+
+/// The whole photo a face is in, with the face marked. The close-up stands in when the photo cannot be read.
+private struct WholeFace: View {
+    @Environment(Model.self) private var m
+    let face: FaceRow
+    @State private var img: CGImage?
+    @State private var gone = false
+    var body: some View {
+        Color.black.opacity(0.25).aspectRatio(1.5, contentMode: .fit)
+            .overlay {
+                if let img { Image(decorative: img, scale: 1).resizable().scaledToFit().overlay { mark } }
+                else if gone { Thumb(face: face.id, size: 96) }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
+            .contentShape(Rectangle())
+            .task(id: face.photo) {
+                guard let path = (try? m.lib.photo(face.photo))?.path else { gone = true; return }
+                if let i = m.small(path) { img = i; return }
+                try? await Task.sleep(for: .milliseconds(60)); if Task.isCancelled { return }          // scrolled past: not read
+                let i = await m.tile(path); if !Task.isCancelled { img = i; gone = i == nil }
+            }
+    }
+    private var mark: some View {
+        GeometryReader { g in
+            Rectangle().strokeBorder(Theme.good, lineWidth: 2)
+                .frame(width: face.box.width * g.size.width, height: face.box.height * g.size.height)
+                .position(x: face.box.midX * g.size.width, y: (1 - face.box.midY) * g.size.height)
+        }
     }
 }
 
@@ -239,7 +284,7 @@ struct FaceListView: View {
             VStack(spacing: 0) {
                 if faces.isEmpty { ContentUnavailableView("No faces here", systemImage: "person.crop.square", description: Text(search.isEmpty ? "Choose another filter above." : "Nothing matches “\(search)”.")).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 else {
-                    HStack { if let p = cur?.0 { Thumb(face: p.cover, size: 64).help("\(p.name), to compare with the faces below"); VStack(alignment: .leading) { Text("Are these \(p.name)?").font(.title3.bold()); Text("Click the right ones. The number shows similarity, not certainty.").foregroundStyle(Theme.dim) } } else { VStack(alignment: .leading) { Text("Ignored faces").font(.title3.bold()); Text("Not offered for naming. Restore the ones you want to name.").foregroundStyle(Theme.dim) } }; Spacer() }.padding(12)
+                    HStack { if let p = cur?.0 { Thumb(face: p.cover, size: 64).help("\(p.name), to compare with the faces below"); VStack(alignment: .leading) { Text("Are these \(p.name)?").font(.title3.bold()); Text("Strong matches (60% or more) are selected: click to change. The percentage shows how alike the faces are, not the chance it is right.").foregroundStyle(Theme.dim) } } else { VStack(alignment: .leading) { Text("Ignored faces").font(.title3.bold()); Text("Not offered for naming. Restore the ones you want to name.").foregroundStyle(Theme.dim) } }; Spacer() }.padding(12)
                     FaceGrid(faces: faces, picked: $picked, score: list == .likely); Divider()
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -253,7 +298,7 @@ struct FaceListView: View {
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onAppear(perform: load).onChange(of: m.version) { load() }.onChange(of: search) { load() }.onChange(of: at) { picked = Selection(); let ids = sets.map(\.0.id); if let i = ids.firstIndex(where: { $0 == at }) { later = Array(ids[(i + 1)...]) } }
+        .onAppear(perform: load).onChange(of: m.version) { load() }.onChange(of: search) { load() }.onChange(of: at) { picked = Selection(list == .likely ? Set(shown.filter { strong($0.score) }.map(\.id)) : []); let ids = sets.map(\.0.id); if let i = ids.firstIndex(where: { $0 == at }) { later = Array(ids[(i + 1)...]) } }
         .onChange(of: sets.flatMap { $0.1.map(\.id) }, initial: true) { m.cards = list == .likely ? sets.flatMap { $0.1.map { Card(face: $0.id, group: nil) } } : [] }
         .onChange(of: m.follow) { if let f = m.follow?.face, let s = sets.first(where: { $0.1.contains { $0.id == f } }) { at = s.0.id } }        // a preview went on to the next person
     }

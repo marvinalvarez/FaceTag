@@ -95,7 +95,7 @@ struct ContentView: View {
         .alert("FaceTag", isPresented: Binding(get: { m.error != nil }, set: { if !$0 { m.error = nil } })) { Button("OK") {} } message: { Text(m.error ?? "") }
     }
     @ViewBuilder func actions(_ r: RootRow) -> some View {
-        Button("Scan Again") { m.scan(r.path) }.disabled(m.busy != nil).help("Look for new and changed photos in this folder. Names stay.")
+        Button("Scan Again") { m.scan(r.path) }.disabled(m.busy != nil).help("Look for new and changed photos in this folder, and take names typed in a Capture One session. Names stay.")
         Button("Rescan for Missed Faces") { m.rescan(r) }.disabled(m.busy != nil).help("Look at every photo again, more slowly and thoroughly. Names stay.")
         Button("Folder Was Moved…") { m.moved(r) }.disabled(m.busy != nil || m.writing != nil).help("Say where this folder is now, so its names stay connected")
         Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: r.path) }.help("Open this folder in Finder")

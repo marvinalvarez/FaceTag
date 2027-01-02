@@ -198,6 +198,20 @@ public final class Database: @unchecked Sendable {
             try run("CREATE TABLE IF NOT EXISTS box_fix(photo_id INTEGER PRIMARY KEY REFERENCES photo(id) ON DELETE CASCADE, how TEXT NOT NULL)")
             try run("PRAGMA user_version=14")
         } }
+        if try int("PRAGMA user_version") < 15 { try transaction {
+            // People tagged without a face box, looked up by person.
+            try run("CREATE INDEX IF NOT EXISTS photo_person_person ON photo_person(person_id)")
+            // For the two counts beside Likely and Ignored, without reading past each face's embedding and picture.
+            // Partial, so that the queries for one group or person do not pick them up.
+            try run("CREATE INDEX IF NOT EXISTS face_likely ON face(suggested_id, photo_id, confirmed, ignored) WHERE confirmed=0 AND ignored=0 AND suggested_id IS NOT NULL")
+            try run("CREATE INDEX IF NOT EXISTS face_ignored ON face(photo_id, ignored) WHERE ignored=1")
+            try run("PRAGMA user_version=15")
+        } }
+        if try int("PRAGMA user_version") < 16 { try transaction {
+            // All that the People list reads of the unnamed faces.
+            try run("CREATE INDEX IF NOT EXISTS face_grouped ON face(cluster_id, photo_id, quality, suggested_id, confirmed, ignored) WHERE confirmed=0 AND ignored=0 AND cluster_id IS NOT NULL")
+            try run("PRAGMA user_version=16")
+        } }
     }
 }
 

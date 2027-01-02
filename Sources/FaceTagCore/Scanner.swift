@@ -82,7 +82,9 @@ public final class Scanner {
     }
 
     /// Updates the photo list. Photos are marked missing only after a complete listing, so a NAS dropout is not a deletion.
-    public func list(_ folder: String) throws -> (Int64, Listing) {
+    /// What is found is saved as the listing goes, and `saved` is told after each part: other work on the catalog, such as
+    /// naming a face, goes in between, and the photos are there to be read before the last folder is listed.
+    public func list(_ folder: String, saved: (_ root: Int64, _ sofar: Listing) throws -> Void = { _, _ in }) throws -> (Int64, Listing) {
         let root = Self.clean(folder)
         guard Self.isFolder(root) else { throw DBError(description: "folder not available: \(root)") }
         let state = Self.clean(URL(fileURLWithPath: db.path).deletingLastPathComponent().path) + "/"
@@ -104,31 +106,45 @@ public final class Scanner {
         }
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
         let walker = FileManager.default.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in broken = true; return true })!
-        try db.transaction {
-            for case let u as URL in walker {
-                guard let v = try? u.resourceValues(forKeys: Set(keys)) else { broken = true; continue }
-                if v.isDirectory == true { if Self.skipped.contains(u.lastPathComponent.lowercased()) { walker.skipDescendants() }; continue }
-                if v.isRegularFile == true { out.files += 1 }
-                guard v.isRegularFile == true, Self.types.contains(u.pathExtension.lowercased()) else { continue }
-                guard let size = v.fileSize.map(Int64.init), let mtime = v.contentModificationDate?.timeIntervalSince1970 else { broken = true; continue }
-                let full = u.path
-                guard full.hasPrefix(root + "/") else { broken = true; continue }
-                let rel = String(full.dropFirst(root.count + 1))
-                var st = stat(); guard lstat(full, &st) == 0 else { broken = true; continue }
-                let mark = Self.mark(st, keeps), m: SQLValue = mark.map { .text($0) } ?? .null
-                seen.insert(rel); out.seen += 1
-                if let k = known[rel] {
-                    if k.1 != size || abs(k.2 - mtime) > Self.slack || (mark != nil && k.4 != nil && mark != k.4) {
-                        try db.run("UPDATE photo SET size=?,mtime=?,mark=?,status='pending',closer=0,missing=0 WHERE id=?", [.int(size), .real(mtime), m, .int(k.0)]); out.changed += 1
-                    } else if k.3 != 0 || k.4 != mark { try db.run("UPDATE photo SET missing=0,mark=? WHERE id=?", [m, .int(k.0)]) }
-                } else {
-                    try db.run("INSERT INTO photo(root_id,rel_path,stem,size,mtime,mark) VALUES(?,?,?,?,?,?)", [.int(id), .text(rel), .text((rel as NSString).deletingPathExtension.lowercased()), .int(size), .real(mtime), m]); out.added += 1
-                    let e = try earlier[Self.key(rel, size)]?.filter({ abs($0.mtime - mtime) <= 2 }) ?? renamed(size, mtime); if !e.isEmpty { try takeOver(from: e.map(\.id), to: db.lastID); out.recognised += 1 }
+        // Reading the drive takes long: it is done outside any transaction, so that the catalog is free meanwhile.
+        var found: [(rel: String, size: Int64, mtime: Double, mark: String?)] = [], told = Date()
+        func save() throws {
+            if !found.isEmpty {
+                try db.transaction {
+                    for (rel, size, mtime, mark) in found {
+                        let m: SQLValue = mark.map { .text($0) } ?? .null
+                        if let k = known[rel] {
+                            if k.1 != size || abs(k.2 - mtime) > Self.slack || (mark != nil && k.4 != nil && mark != k.4) {
+                                try db.run("UPDATE photo SET size=?,mtime=?,mark=?,status='pending',closer=0,missing=0 WHERE id=?", [.int(size), .real(mtime), m, .int(k.0)]); out.changed += 1
+                            } else if k.3 != 0 || k.4 != mark { try db.run("UPDATE photo SET missing=0,mark=? WHERE id=?", [m, .int(k.0)]) }
+                        } else {
+                            try db.run("INSERT INTO photo(root_id,rel_path,stem,size,mtime,mark) VALUES(?,?,?,?,?,?)", [.int(id), .text(rel), .text((rel as NSString).deletingPathExtension.lowercased()), .int(size), .real(mtime), m]); out.added += 1
+                            let e = try earlier[Self.key(rel, size)]?.filter({ abs($0.mtime - mtime) <= 2 }) ?? renamed(size, mtime); if !e.isEmpty { try takeOver(from: e.map(\.id), to: db.lastID); out.recognised += 1 }
+                        }
+                    }
                 }
+                found.removeAll(keepingCapacity: true)
             }
-            out.complete = !broken && Self.isFolder(root)
-            if out.complete { for (p, k) in known where !seen.contains(p) { try db.run("UPDATE photo SET missing=1 WHERE id=?", [.int(k.0)]); out.missing += 1; if k.3 != 1 { out.gone += 1 } } }
+            told = Date()
+            try saved(id, out)
         }
+        for case let u as URL in walker {
+            guard let v = try? u.resourceValues(forKeys: Set(keys)) else { broken = true; continue }
+            if v.isDirectory == true { if Self.skipped.contains(u.lastPathComponent.lowercased()) { walker.skipDescendants() }; continue }
+            if v.isRegularFile == true { out.files += 1 }
+            guard v.isRegularFile == true, Self.types.contains(u.pathExtension.lowercased()) else { continue }
+            guard let size = v.fileSize.map(Int64.init), let mtime = v.contentModificationDate?.timeIntervalSince1970 else { broken = true; continue }
+            let full = u.path
+            guard full.hasPrefix(root + "/") else { broken = true; continue }
+            let rel = String(full.dropFirst(root.count + 1))
+            var st = stat(); guard lstat(full, &st) == 0 else { broken = true; continue }
+            seen.insert(rel); out.seen += 1
+            found.append((rel, size, mtime, Self.mark(st, keeps)))
+            if found.count >= 500 || -told.timeIntervalSinceNow > 2 { try save() }
+        }
+        try save()
+        out.complete = !broken && Self.isFolder(root)
+        if out.complete { try db.transaction { for (p, k) in known where !seen.contains(p) { try db.run("UPDATE photo SET missing=1 WHERE id=?", [.int(k.0)]); out.missing += 1; if k.3 != 1 { out.gone += 1 } } } }
         return (id, out)
     }
 
@@ -258,6 +274,7 @@ public final class Scanner {
                 }
             }
             p.named += try readSidecars(root: id, only: Set(part.map(\.0)))
+            p.named += try readSessions(root: id, only: Set(part.map(\.0)))
             progress(p)
         }
         p.cancelled = control.cancelled && p.done + p.errors < p.total

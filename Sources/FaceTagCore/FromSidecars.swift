@@ -8,61 +8,118 @@ import Foundation
 /// here, 4 a name the file has only as a face box: shown, and left as it is until the user changes it.
 extension Scanner {
     /// Brings these photos, or all, up to date with their .xmp files. Reads the files only. Returns how many names it took from them.
-    @discardableResult func readSidecars(root id: Int64, only: Set<Int64>? = nil) throws -> Int {
+    @discardableResult func readSidecars(root id: Int64, only: Set<Int64>? = nil, tick: (Int, Int) -> Void = { _, _ in }) throws -> Int {
         guard let root = try db.run("SELECT path FROM library_root WHERE id=?", [.int(id)]).first?.first?.s else { return 0 }
-        let rows = try db.run("SELECT id,rel_path,width,height,orientation,cleared FROM photo WHERE root_id=? AND missing=0 AND status='done' AND held=0 ORDER BY id", [.int(id)])
+        let these = only.map { " AND id IN (\($0.map(String.init).joined(separator: ",")))" } ?? ""          // not the whole folder for one photo
+        let rows = try db.run("SELECT id,rel_path,width,height,orientation,cleared FROM photo WHERE root_id=? AND missing=0 AND status='done' AND held=0\(these) ORDER BY id", [.int(id)])
         var folders = SidecarName.Folders(root), n = 0
-        try db.transaction { try Library(db: db).keepPairs() }
-        for r in rows where only?.contains(r[0].i) != false {
-            let side = Self.sidecar(root + "/" + folders.sidecar(r[1].s))
-            // Without a sidecar only the names to take off matter: they are done, unless the photo itself carries them.
-            if side == nil, try db.int("SELECT count(*) FROM unsaved WHERE photo_id=? AND added=0", [r[0]]) + db.int("SELECT count(*) FROM keyword WHERE photo_id=?", [r[0]]) == 0 { continue }
-            let d = side ?? Embedded.seeded(root + "/" + r[1].s, into: nil) ?? Data(XMPEditor.empty.utf8)
-            guard let x = try? XMPEditor.read(d) else { continue }        // Write Names reports files it cannot read
-            let words = Set(x.subject + x.hierarchy.map { XMPEditor.nfc($0.components(separatedBy: "|").last ?? $0) }), shown = Set(x.person + x.hierarchy.compactMap(XMPEditor.leaf))
-            let pets = Set(x.hierarchy.filter { $0.hasPrefix("Pets|") }.compactMap(XMPEditor.leaf)), boxed = Set(x.regions.map(\.name))
-            try db.transaction {
-                let waiting = try db.run("SELECT name,added FROM unsaved WHERE photo_id=?", [r[0]])
-                func having(_ kinds: Int64...) -> Set<String> { Set(waiting.filter { kinds.contains($0[1].i) }.map { XMPEditor.nfc($0[0].s) }) }
-                let adding = having(1, 3), removing = having(0), boxOnly = having(4), moved = having(3)
-                // Deleted elsewhere. The face stays, unnamed. A box or person left behind for the name is still to be taken out (2).
-                var left: [String] = [], dropped: Set<String> = []
-                for p in try side == nil ? [] : db.run("SELECT id,name FROM person WHERE id IN (SELECT person_id FROM face WHERE photo_id=? AND confirmed=1 AND stale=0 UNION SELECT person_id FROM photo_person WHERE photo_id=?)", [r[0], r[0]]) {
-                    let name = XMPEditor.nfc(p[1].s); if words.contains(name) || adding.contains(name) || boxOnly.contains(name) && boxed.contains(name) { continue }
-                    dropped.insert(name)
-                    try db.run("UPDATE face SET person_id=NULL,confirmed=0,suggested_id=NULL WHERE photo_id=? AND person_id=? AND confirmed=1", [r[0], p[0]])
-                    try db.run("DELETE FROM photo_person WHERE photo_id=? AND person_id=?", [r[0], p[0]])
-                    if shown.contains(name) || boxed.contains(name) { left.append(p[1].s) }
-                }
-                // A name the file has as a keyword and as a person, unless it is waiting to be taken off. Remove All Tags: none.
-                func there(_ name: String) -> Bool { words.contains(name) && !removing.contains(name) }
-                // A face box counts also without a keyword, unless its name is on the way out.
-                let going = removing.union(having(2)).union(dropped)
-                if side != nil, r[5].i == 0 || removing.isEmpty { n += try take(shown.filter(there).sorted(), x.regions.filter { !$0.name.isEmpty && !going.contains($0.name) }, pets: pets, adding: adding, moved: moved, photo: r[0].i, file: root + "/" + r[1].s, size: (r[2].i, r[3].i), orientation: Int(r[4].i)) }
-                let boxNames = try db.run("SELECT name FROM person WHERE id IN (SELECT person_id FROM face WHERE photo_id=? AND confirmed=1 AND stale=0)", [r[0]]).map { $0[0].s }
-                    .filter { let name = XMPEditor.nfc($0); return side != nil && boxed.contains(name) && !words.contains(name) && !adding.contains(name) && !going.contains(name) }
-                // Only what still has to be written stays in the list.
-                try db.run("DELETE FROM unsaved WHERE photo_id=?", [r[0]])
-                for w in waiting {
-                    let name = XMPEditor.nfc(w[0].s)
-                    let gone = !shown.contains(name) && !boxed.contains(name)
-                    let done: Bool
-                    switch w[1].i {
-                    case 1: done = try side != nil && words.contains(name) && (boxed.contains(name) || db.int("SELECT count(*) FROM face WHERE photo_id=? AND confirmed=1 AND person_id=(SELECT id FROM person WHERE name=?)", [r[0], w[0]]) == 0)
-                    case 0: done = gone && !words.contains(name)
-                    case 2: done = gone || words.contains(name)          // put back elsewhere: it stays
-                    case 3: done = false                                 // until written
-                    default: done = words.contains(name) || !boxed.contains(name)
+        try db.transaction { try Library(db: db).keepPairs(near: only) }
+        for start in stride(from: 0, to: rows.count, by: 64) {
+            tick(start, rows.count)
+            // The files of these photos are read several at once. What they say is then taken in one photo after another.
+            let part = try rows[start..<min(start + 64, rows.count)].map { r in
+                (r, folders.siblings(r[1].s), try db.int("SELECT count(*) FROM unsaved WHERE photo_id=? AND added=0", [r[0]]) + db.int("SELECT count(*) FROM keyword WHERE photo_id=?", [r[0]]) > 0)
+            }
+            let read = try together(part.count) { i -> (Bool, (subject: [String], hierarchy: [String], person: [String], regions: [NamedRegion]))? in
+                let (r, siblings, off) = part[i]
+                let side = Self.sidecar(root + "/" + SidecarName.of(r[1].s, among: siblings, in: root))
+                // Without a sidecar only the names to take off matter: they are done, unless the photo itself carries them.
+                if side == nil && !off { return nil }
+                let d = side ?? Embedded.seeded(root + "/" + r[1].s, into: nil) ?? Data(XMPEditor.empty.utf8)
+                return (try? XMPEditor.read(d)).map { (side != nil, $0) }        // Write Names reports files it cannot read
+            }
+            for (i, found) in read.enumerated() {
+                guard let (filed, x) = found else { continue }
+                let r = part[i].0
+                let words = Set(x.subject + x.hierarchy.map { XMPEditor.nfc($0.components(separatedBy: "|").last ?? $0) }), shown = Set(x.person + x.hierarchy.compactMap(XMPEditor.leaf))
+                let pets = Set(x.hierarchy.filter { $0.hasPrefix("Pets|") }.compactMap(XMPEditor.leaf)), boxed = Set(x.regions.map(\.name))
+                try db.transaction {
+                    let waiting = try db.run("SELECT name,added FROM unsaved WHERE photo_id=?", [r[0]])
+                    func having(_ kinds: Int64...) -> Set<String> { Set(waiting.filter { kinds.contains($0[1].i) }.map { XMPEditor.nfc($0[0].s) }) }
+                    let adding = having(1, 3), removing = having(0), boxOnly = having(4), moved = having(3)
+                    // Deleted elsewhere. The face stays, unnamed. A box or person left behind for the name is still to be taken out (2).
+                    var left: [String] = [], dropped: Set<String> = []
+                    for p in try !filed ? [] : db.run("SELECT id,name FROM person WHERE id IN (SELECT person_id FROM face WHERE photo_id=? AND confirmed=1 AND stale=0 UNION SELECT person_id FROM photo_person WHERE photo_id=?)", [r[0], r[0]]) {
+                        let name = XMPEditor.nfc(p[1].s); if words.contains(name) || adding.contains(name) || boxOnly.contains(name) && boxed.contains(name) { continue }
+                        dropped.insert(name)
+                        try db.run("UPDATE face SET person_id=NULL,confirmed=0,suggested_id=NULL WHERE photo_id=? AND person_id=? AND confirmed=1", [r[0], p[0]])
+                        try db.run("DELETE FROM photo_person WHERE photo_id=? AND person_id=?", [r[0], p[0]])
+                        if shown.contains(name) || boxed.contains(name) { left.append(p[1].s) }
                     }
-                    if !done { try db.run("INSERT INTO unsaved VALUES(?,?,?)", [r[0], w[0], w[1]]) }
+                    // A name the file has as a keyword and as a person, unless it is waiting to be taken off. Remove All Tags: none.
+                    func there(_ name: String) -> Bool { words.contains(name) && !removing.contains(name) }
+                    // A face box counts also without a keyword, unless its name is on the way out.
+                    let going = removing.union(having(2)).union(dropped)
+                    if filed, r[5].i == 0 || removing.isEmpty { n += try take(shown.filter(there).sorted(), x.regions.filter { !$0.name.isEmpty && !going.contains($0.name) }, pets: pets, adding: adding, moved: moved, photo: r[0].i, file: root + "/" + r[1].s, size: (r[2].i, r[3].i), orientation: Int(r[4].i)) }
+                    let boxNames = try db.run("SELECT name FROM person WHERE id IN (SELECT person_id FROM face WHERE photo_id=? AND confirmed=1 AND stale=0)", [r[0]]).map { $0[0].s }
+                        .filter { let name = XMPEditor.nfc($0); return filed && boxed.contains(name) && !words.contains(name) && !adding.contains(name) && !going.contains(name) }
+                    // Only what still has to be written stays in the list.
+                    try db.run("DELETE FROM unsaved WHERE photo_id=?", [r[0]])
+                    for w in waiting {
+                        let name = XMPEditor.nfc(w[0].s)
+                        let gone = !shown.contains(name) && !boxed.contains(name)
+                        let done: Bool
+                        switch w[1].i {
+                        case 1: done = try filed && words.contains(name) && (boxed.contains(name) || db.int("SELECT count(*) FROM face WHERE photo_id=? AND confirmed=1 AND person_id=(SELECT id FROM person WHERE name=?)", [r[0], w[0]]) == 0)
+                        case 0: done = gone && !words.contains(name)
+                        case 2: done = gone || words.contains(name)          // put back elsewhere: it stays
+                        case 3: done = false                                 // until written
+                        default: done = words.contains(name) || !boxed.contains(name)
+                        }
+                        if !done { try db.run("INSERT INTO unsaved VALUES(?,?,?)", [r[0], w[0], w[1]]) }
+                    }
+                    for name in left { try db.run("INSERT OR IGNORE INTO unsaved VALUES(?,?,2)", [r[0], .text(name)]) }
+                    for name in boxNames { try db.run("INSERT OR IGNORE INTO unsaved VALUES(?,?,4)", [r[0], .text(name)]) }
+                    // Keyword changes the file already shows are done.
+                    let all = Set(x.subject + x.hierarchy.flatMap { $0.components(separatedBy: "|") })
+                    for k in try db.run("SELECT word,now FROM keyword WHERE photo_id=?", [r[0]]) {
+                        let word = k[0].s, now = k[1].s
+                        if word == now ? filed && all.contains(word) : !all.contains(word) && (now.isEmpty || all.contains(now)) { try db.run("DELETE FROM keyword WHERE photo_id=? AND word=?", [r[0], k[0]]) }
+                    }
                 }
-                for name in left { try db.run("INSERT OR IGNORE INTO unsaved VALUES(?,?,2)", [r[0], .text(name)]) }
-                for name in boxNames { try db.run("INSERT OR IGNORE INTO unsaved VALUES(?,?,4)", [r[0], .text(name)]) }
-                // Keyword changes the file already shows are done.
-                let all = Set(x.subject + x.hierarchy.flatMap { $0.components(separatedBy: "|") })
-                for k in try db.run("SELECT word,now FROM keyword WHERE photo_id=?", [r[0]]) {
-                    let word = k[0].s, now = k[1].s
-                    if word == now ? side != nil && all.contains(word) : !all.contains(word) && (now.isEmpty || all.contains(now)) { try db.run("DELETE FROM keyword WHERE photo_id=? AND word=?", [r[0], k[0]]) }
+            }
+        }
+        return n
+    }
+
+    /// Names typed as keywords in a Capture One session that FaceTag does not have yet: put on the photo, to be written like a name given here.
+    /// Only where the session saved the photo after its .xmp file was saved, and never a name that was renamed, merged, deleted or taken off here.
+    /// A new name is made only for one filed under People. Each name is taken from a session once: one removed here afterwards stays removed. Reads the session's settings only. Returns how many names it took.
+    @discardableResult func readSessions(root id: Int64, only: Set<Int64>? = nil) throws -> Int {
+        guard let root = try db.run("SELECT path FROM library_root WHERE id=?", [.int(id)]).first?.first?.s else { return 0 }
+        let these = only.map { " AND id IN (\($0.map(String.init).joined(separator: ",")))" } ?? ""
+        let rows = try db.run("SELECT id,rel_path FROM photo WHERE root_id=? AND missing=0 AND status='done' AND held=0 AND cleared=0\(these) ORDER BY id", [.int(id)])
+        var sessions: [String: Bool] = [:], found: [(photo: SQLValue, words: [String], newer: Bool)] = []
+        for r in rows {          // the drive is read outside the transaction, so that the catalog is free meanwhile
+            let path = root + "/" + r[1].s, folder = (path as NSString).deletingLastPathComponent
+            if sessions[folder] == nil { sessions[folder] = CaptureOne.session(in: folder) }
+            guard sessions[folder] == true, let info = (try? CaptureOne.info(path)) ?? nil, let list = info.value(SessionInfo.keywords) else { continue }
+            found.append((r[0], SessionInfo.list(list), !CaptureOne.older(than: root + "/" + SidecarName.at(r[1].s, in: root), path)))
+        }
+        if found.isEmpty { return 0 }
+        let lib = Library(db: db); var n = 0
+        try db.transaction {
+            // The names a session has had for a photo. Also noted where the .xmp file is newer, so that an old setting saved again brings nothing back.
+            try db.run("CREATE TABLE IF NOT EXISTS session_name(photo_id INTEGER NOT NULL REFERENCES photo(id) ON DELETE CASCADE, name TEXT NOT NULL, PRIMARY KEY(photo_id, name))")
+            var known: [String: (id: Int64, name: String)] = [:]
+            for p in try db.run("SELECT id,name FROM person") { known[XMPEditor.nfc(p[1].s).lowercased()] = (p[0].i, p[1].s) }
+            let gone = Set(try db.run("SELECT name FROM gone").map { XMPEditor.nfc($0[0].s).lowercased() })
+            for (photo, words, newer) in found {
+                for word in words {
+                    let parts = word.components(separatedBy: "|"), leaf = parts.last ?? word, key = leaf.lowercased()
+                    var person = known[key]
+                    if person == nil {
+                        guard parts.count > 1, parts[0] == "People", !gone.contains(key), (try? Library.clean(name: leaf)) == leaf else { continue }
+                        person = (try lib.person(named: leaf), leaf); known[key] = person
+                    }
+                    guard let p = person else { continue }
+                    if try db.int("SELECT count(*) FROM session_name WHERE photo_id=? AND name=?", [photo, .text(key)]) > 0 { continue }
+                    try db.run("INSERT INTO session_name VALUES(?,?)", [photo, .text(key)])
+                    if !newer { continue }
+                    if try db.int("SELECT count(*) FROM unsaved WHERE photo_id=? AND name=? AND added IN (0,2)", [photo, .text(p.name)]) > 0 { continue }
+                    if try db.int("SELECT count(*) FROM face WHERE photo_id=? AND person_id=? AND confirmed=1 AND stale=0", [photo, .int(p.id)]) > 0 { continue }
+                    if try db.int("SELECT count(*) FROM photo_person WHERE photo_id=? AND person_id=?", [photo, .int(p.id)]) > 0 { continue }
+                    try db.run("INSERT INTO photo_person(photo_id,person_id) VALUES(?,?)", [photo, .int(p.id)]); n += 1
                 }
             }
         }
